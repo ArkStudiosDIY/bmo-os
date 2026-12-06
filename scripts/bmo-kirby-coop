@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""Separate native DS co-op session; restores the normal BMO launcher on exit."""
+from pathlib import Path
+import os,subprocess,signal,time,json,fcntl
+
+home=Path.home()
+root=home/'.local/share/bmo-coop'
+root.mkdir(parents=True,exist_ok=True)
+lock=(root/'session.lock').open('w')
+try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+except BlockingIOError:raise SystemExit('A Kirby co-op session is already open.')
+runtime=home/'.local/share/bmo-melonds-1.1/squashfs-root/AppRun'
+rom=home/'BMO/roms/nds/Kirby Super Star Ultra.nds'
+if not runtime.is_file() or not rom.is_file():raise SystemExit('The co-op runtime or Kirby game is missing.')
+for process in Path('/proc').iterdir():
+ if not process.name.isdigit():continue
+ try:
+  args=(process/'cmdline').read_bytes().split(b'\0')
+  if args and (args[0]==b'/usr/bin/retroarch' or args[0]==os.fsencode(runtime)):
+   raise SystemExit('Save and close the current game before starting co-op.')
+ except (FileNotFoundError,PermissionError,ProcessLookupError):continue
+
+launcher=home/'.local/bin/bmo-home'
+pids=subprocess.run(['pgrep','-f',r'^/usr/bin/python3 -m bmo[.]app( |$)'],capture_output=True,text=True).stdout.split()
+for pid in pids:
+ try:os.kill(int(pid),signal.SIGTERM)
+ except ProcessLookupError:pass
+for _ in range(30):
+ if not any((Path('/proc')/pid).exists() for pid in pids):break
+ time.sleep(.1)
+
+environment=os.environ.copy()
+environment.update(DISPLAY=':0',XAUTHORITY=str(home/'.Xauthority'),XDG_RUNTIME_DIR='/run/user/'+str(os.getuid()),
+ XDG_CONFIG_HOME=str(root/'config'),QT_QPA_PLATFORM='xcb',QT_AUTO_SCREEN_SCALE_FACTOR='0',QT_SCALE_FACTOR='1',
+ SDL_AUDIODRIVER='pulseaudio')
+environment.pop('QT_PLUGIN_PATH',None)
+environment.pop('QT_QPA_PLATFORM_PLUGIN_PATH',None)
+native=None
+def close_session(*_):
+ if native is not None and native.poll() is None:native.send_signal(signal.SIGINT)
+signal.signal(signal.SIGTERM,close_session)
+signal.signal(signal.SIGINT,close_session)
+try:
+ with (root/'session.log').open('ab',buffering=0) as log:
+  native=subprocess.Popen(['stdbuf','-oL','-eL',str(runtime),str(rom)],env=environment,
+   cwd=root,stdin=subprocess.DEVNULL,stdout=log,stderr=log)
+  (root/'session.json').write_text(json.dumps({'wrapper_pid':os.getpid(),'emulator_pid':native.pid,'started':time.time()}))
+  native.wait()
+finally:
+ (root/'session.json').unlink(missing_ok=True)
+ if native is not None and native.poll() is None:
+  native.send_signal(signal.SIGINT);native.wait()
+ restore=environment.copy();restore.pop('XDG_CONFIG_HOME',None)
+ with (root/'return.log').open('ab') as log:
+  subprocess.Popen([str(launcher)],env=restore,stdin=subprocess.DEVNULL,stdout=log,stderr=log,start_new_session=True)
