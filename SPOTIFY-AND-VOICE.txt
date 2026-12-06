@@ -1,0 +1,12 @@
+Optional Spotify and voice features
+
+Music uses the separately installed Spotify Soloist client. Follow the upstream
+setup to obtain your own client credentials, then run scripts/setup-spotify.py
+on the Pi. BMO uses the user's local authorization for saved playlists. Keep
+the generated credentials and sessions in the user's private configuration.
+Soloist: https://github.com/spotify/soloist
+
+Ask BMO can run in text mode. The voice modes require a microphone and their
+own speech runtime. Hold to talk uses local Whisper where installed. The
+wake phrase uses Vosk and speech output can use Piper. Configure the desired
+provider before using optional conversation, PC, or home-device features.

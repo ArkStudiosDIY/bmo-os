@@ -1,0 +1,4 @@
+BMO OS launcher source is distributed under GPL-3.0-or-later. See LICENSE.
+Third-party runtime dependencies retain their own licenses.
+This package contains no bundled ROMs, BIOS files, or native games.
+Enclosure design credit: KatzCreates, BMOctoprint (CC BY-NC-SA 4.0).

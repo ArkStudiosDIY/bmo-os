@@ -1,0 +1,10 @@
+Display and touch orientation
+
+If your screen is mounted upside down, rotate the desktop output and apply
+the same orientation to the touchscreen. Test the four corners before
+assembling the case. Select your actual output and touchscreen identifiers
+from xrandr and xinput.
+
+scripts/bmo-display-orientation.py contains the orientation helper used by
+the enclosure build. Review its command-line help for deployment options.
+scripts/display-fallback.sh provides a display recovery path.

@@ -1,0 +1,45 @@
+BMO Xbox Bluetooth repair — November 23, 2026
+
+Controller: Microsoft Xbox Series X/S, Bluetooth 045e:0b13.
+Pi: Raspberry Pi 4B, BlueZ 5.82, built-in Bluetooth adapter.
+
+Confirmed symptom: controller remained flashing despite Paired/Connected,
+no usable input, repeated connect/disconnect cycles.
+
+Applied the bonding and timing workarounds documented at:
+https://github.com/atar-axis/xpadneo/blob/master/docs/TROUBLESHOOTING.md
+Section: Controller Keeps Blinking After Pairing.
+
+/etc/bluetooth/main.conf:
+[General]
+Privacy = device
+JustWorksRepairing = confirm
+ControllerMode = dual
+[LE]
+MinConnectionInterval = 7
+MaxConnectionInterval = 9
+ConnectionLatency = 0
+ConnectionSupervisionTimeout = 200
+
+Rebuilt the failed bond and marked this controller trusted.
+With Bluetooth stopped, added to this controller's root-only pairing info:
+[ConnectionParameters]
+MinInterval=6
+MaxInterval=6
+Latency=0
+Timeout=300
+Then started Bluetooth and reconnected.
+
+Verified: user confirmed solid controller light; live button down/up and
+left-stick axis events reached the Pi over Bluetooth; SDL recognizes
+Xbox Series X Controller; matching RetroArch udev profile is installed.
+No custom kernel driver or controller firmware update was installed.
+
+Normal use: tap Xbox to turn on and reconnect. Do not press Pair for normal
+reconnection. Removing/re-pairing rewrites the controller-specific settings;
+reapply the timing section if needed. Configuration and root-only pairing
+info backups were retained on the Pi. No pairing keys are included here.
+
+Global Privacy=device can affect pairing some unrelated Bluetooth devices.
+If that occurs, investigate this setting before replacing working hardware.
+Full gameplay and power-cycle/reboot reconnection tests remain separate.

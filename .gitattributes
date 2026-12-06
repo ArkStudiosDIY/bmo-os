@@ -1,0 +1,4 @@
+* text=auto
+*.sh text eol=lf
+scripts/bmo-kirby-coop text eol=lf
+*.py text eol=lf
