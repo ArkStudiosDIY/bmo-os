@@ -8,14 +8,53 @@ def normalize(text):
     return ' '.join(re.findall(r'[a-z0-9]+', clean.encode('ascii', 'ignore').decode()))
 
 
-def action_request(text):
-    phrase = normalize(text)
+def command_phrase(text):
     # Whisper sometimes writes the spoken address as "Emo" or "ABMO". Only strip
     # these at the start; the remaining phrase must still be an explicit command.
-    phrase = re.sub(
+    return re.sub(
         r'^(?:(?:(?:hey|hi|ok|okay) )?(?:bmo|b mo|b m o|bemo|beemo|be mo|emo|abmo) '
-        r'|please |can you |could you |would you )+', '', phrase)
-    phrase = re.sub(r'^let s ', '', phrase).removesuffix(' please')
+        r'|please |(?:can|could|would) you |(?:can|could) we |let s |lets |let us |i d like (?:you )?to )+',
+        '', normalize(text)).removesuffix(' please')
+
+
+def command_candidate(text):
+    return bool(re.match(
+        r'^(?:open|launch|start|switch|show|bring|pull|put|load|play|pause|resume|continue|save|skip|stop|turn|dim|set|ring|mute|unmute)\b',
+        command_phrase(text)))
+
+
+def action_request(text):
+    if re.fullmatch(r'(?:hey|hi|hello)(?: there)? (?:bmo|b mo|b m o|bemo|beemo|be mo|emo|abmo)', normalize(text)):
+        return 'menu', ''
+    phrase = command_phrase(text)
+    game_actions = {
+        'pause and save': 'save_game', 'pause and save the game': 'save_game',
+        'save game': 'save_game', 'save the game': 'save_game', 'save my game': 'save_game',
+        'save snapshot': 'save_game', 'pause game': 'pause_game', 'pause the game': 'pause_game',
+        'resume game': 'resume_game', 'resume the game': 'resume_game',
+        'keep playing': 'resume_game', 'continue game': 'resume_game',
+        'game night': 'game_night', 'good night': 'good_night', 'goodnight': 'good_night',
+        'volume up': 'up', 'turn it up': 'up', 'louder': 'up', 'turn up the volume': 'up',
+        'volume down': 'down', 'turn it down': 'down', 'quieter': 'down', 'turn down the volume': 'down',
+        'mute': 'mute', 'mute audio': 'mute', 'unmute': 'unmute', 'unmute audio': 'unmute',
+    }
+    if phrase in game_actions:
+        action = game_actions[phrase]
+        return ('system_volume', action) if action in ('up', 'down', 'mute', 'unmute') else (action, '')
+    system_volume = re.fullmatch(r'(?:set )?(?:the )?(?:bmo |system )?volume (?:to )?(\d{1,3})(?: percent)?', phrase)
+    if system_volume:
+        return 'system_volume', str(min(100, int(system_volume[1])))
+    resume = re.fullmatch(r'(?:continue|resume) (.+)', phrase)
+    if resume and not re.search(r'\b(?:music|spotify|playback|song|track|playlist)\b', resume[1]):
+        return 'continue_game', resume[1]
+    spotify = re.fullmatch(
+        r'(?:(?:open|launch|start|show|pull up|bring up|switch to) spotify|put spotify on)'
+        r'(?: (?:for me|on (?:(?:my|the) )?(?:bmo|pi|raspberry pi|pc|computer|desktop)))?',
+        phrase)
+    if spotify:
+        if phrase.endswith((' pc', ' computer', ' desktop')):
+            return 'pc_app', 'spotify'
+        return 'spotify', ''
     music = {
         'pause music': 'pause', 'pause the music': 'pause', 'pause spotify': 'pause',
         'stop music': 'pause', 'stop the music': 'pause',
@@ -41,8 +80,6 @@ def action_request(text):
     pc = re.fullmatch(r'(?:open|launch) (discord|chrome|chatgpt|codex|crunchyroll|fmhy|calculator|file explorer)(?: on (?:my |the )?(?:pc|computer|desktop))?', phrase)
     if pc:
         return 'pc_app', {'codex': 'chatgpt', 'file explorer': 'explorer'}.get(pc[1], pc[1])
-    if phrase in ('open spotify on my pc', 'open spotify on my computer'):
-        return 'pc_app', 'spotify'
     group = re.fullmatch(r'(?:turn|switch) (on|off) (?:all (?:the |my )?lights|all lights)', phrase)
     if not group:
         trailing = re.fullmatch(r'(?:turn|switch) all (?:the |my )?lights (on|off)', phrase)
@@ -59,10 +96,15 @@ def action_request(text):
     elif light:
         return 'light_' + light[1], light[2]
     shortcuts = {
+        'show the menu': 'menu', 'open the menu': 'menu', 'open menu': 'menu',
+        'show me the menu': 'menu', 'show me at the menu': 'menu', 'show menu': 'menu',
         'open spotify': 'spotify', 'open music': 'spotify', 'show spotify': 'spotify',
         'open the game library': 'games', 'open the arcade': 'games', 'open games': 'games',
         'open the pi desktop': 'desktop', 'open pi desktop': 'desktop', 'show the pi desktop': 'desktop',
-        'open home': 'home', 'open home dashboard': 'home', 'show my lights': 'home',
+        'open home': 'home', 'open home dashboard': 'home', 'show my lights': 'lights',
+        'open lights': 'lights', 'show lights': 'lights',
+        'open camera': 'camera', 'open the camera': 'camera', 'show the camera': 'camera',
+        'show camera': 'camera', 'show the camera feed': 'camera', 'camera mode': 'camera',
         'find my iphone': 'find_phone', 'find my phone': 'find_phone',
         'ring my iphone': 'find_phone', 'ring my phone': 'find_phone',
         'ping my iphone': 'find_phone', 'ping my phone': 'find_phone',

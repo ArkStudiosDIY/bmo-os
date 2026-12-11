@@ -9,7 +9,8 @@ import threading
 import time
 
 from PyQt5 import QtCore as C, QtWidgets as W
-from .touch import TouchPushButton
+from .touch import TouchPushButton, TouchSlider
+from .icons import icon
 
 worker_context = threading.local()
 
@@ -78,55 +79,66 @@ class BluetoothDialog(W.QDialog):
         self.cancelled = threading.Event()
         self.setWindowTitle('Controllers & Bluetooth')
         self.setWindowFlags(C.Qt.Dialog | C.Qt.FramelessWindowHint)
-        self.setMinimumSize(840, 490)
+        self.setMinimumSize(800, 450)
+        self.resize(940, 530)
         self.setStyleSheet('''
-            QDialog { background:#172d29; color:#edf0da; }
+            QDialog { background:#101822; color:#edf0da; }
+            QFrame#devicePanel { background:#192531; border:1px solid #415653; border-radius:20px; }
             QLabel { color:#edf0da; background:transparent; }
             QLabel#heading { font-size:32px; font-weight:700; }
-            QListWidget, QComboBox { background:#223d35; color:#edf0da; border:1px solid #456458;
-                border-radius:10px; padding:6px; font-size:17px; }
-            QListWidget::item { min-height:37px; padding-left:9px; }
-            QListWidget::item:selected { background:#466959; color:white; }
-            QPushButton { background:#223e38; border:1px solid #48685b; border-radius:14px;
-                min-height:35px; font-size:16px; padding:6px 14px; }
+            QLabel#panelTitle { color:#f0ebda; font-size:21px; font-weight:700; }
+            QListWidget, QComboBox { background:#1e2d38; color:#edf0da; border:1px solid #456458;
+                border-radius:12px; padding:6px; font-size:16px; }
+            QListWidget::item { min-height:51px; padding-left:12px; border-bottom:1px solid #354b4c; }
+            QListWidget::item:selected { background:#3d604f; color:white; border-radius:8px; }
+            QPushButton { background:#273d3d; border:1px solid #56706a; border-radius:14px;
+                min-height:37px; font-size:15px; padding:6px 12px; text-align:center; }
+            QPushButton:focus, QComboBox:focus, QListWidget:focus { border:2px solid #d3e6bd; }
             QPushButton:pressed { background:#466959; }
             QPushButton:disabled { color:#82988c; }
+            QSlider::groove:horizontal { height:6px;background:#435959;border-radius:3px; }
+            QSlider::sub-page:horizontal { background:#9dcaad;border-radius:3px; }
+            QSlider::handle:horizontal { width:20px;margin:-7px 0;background:#d1e7bd;border-radius:10px; }
+            QSlider:focus { border:2px solid #a4c4aa;border-radius:8px; }
         ''')
         layout = W.QVBoxLayout(self)
-        layout.setContentsMargins(23, 18, 23, 18)
-        heading = W.QLabel('Controllers & Bluetooth')
+        layout.setContentsMargins(21, 17, 21, 16)
+        header = W.QHBoxLayout()
+        heading = W.QLabel('Bluetooth & audio')
         heading.setObjectName('heading')
-        layout.addWidget(heading)
-        self.status = W.QLabel('Turn on your controller or speaker, enable pairing mode, then tap Scan.')
+        header.addWidget(heading, 1)
+        self.done_button = TouchPushButton('Done')
+        self.done_button.clicked.connect(self.accept)
+        header.addWidget(self.done_button)
+        layout.addLayout(header)
+        self.status = W.QLabel('Put the device in pairing mode, then select Scan.')
         self.status.setTextFormat(C.Qt.PlainText)
         self.status.setWordWrap(True)
         self.status.setMinimumHeight(34)
         layout.addWidget(self.status)
-        hint = W.QLabel('Xbox: hold the small Pair button until the Xbox light flashes quickly. '
-                        'Select Xbox Wireless Controller below, then Pair / connect.')
-        hint.setWordWrap(True)
-        hint.setStyleSheet('color:#a8c5b6;font-size:14px;')
-        layout.addWidget(hint)
+        columns = W.QHBoxLayout()
+        columns.setSpacing(14)
+        layout.addLayout(columns, 1)
+        device_panel = W.QFrame()
+        device_panel.setObjectName('devicePanel')
+        device_layout = W.QVBoxLayout(device_panel)
+        device_layout.setContentsMargins(13, 13, 13, 13)
+        columns.addWidget(device_panel, 3)
         filters = W.QHBoxLayout()
         self.filter = TouchComboBox()
         self.filter.addItems(['All devices', 'Controllers', 'Speakers & headphones'])
         self.filter.currentIndexChanged.connect(self.filter_devices)
         filters.addWidget(self.filter, 1)
-        for label, direction in [('▲', -1), ('▼', 1)]:
-            arrow = TouchPushButton(label)
-            arrow.setFixedWidth(64)
-            arrow.clicked.connect(lambda checked=False, step=direction: self.list.verticalScrollBar().setValue(
-                self.list.verticalScrollBar().value() + step * 140))
-            filters.addWidget(arrow)
-        layout.addLayout(filters)
-        self.list = TouchListWidget()
-        self.list.setVerticalScrollMode(W.QAbstractItemView.ScrollPerPixel)
-        W.QScroller.grabGesture(self.list.viewport(), W.QScroller.LeftMouseButtonGesture)
-        self.list.currentItemChanged.connect(self.update_buttons)
-        layout.addWidget(self.list, 1)
-        controls = W.QHBoxLayout()
         self.scan_button = TouchPushButton('Scan')
         self.scan_button.clicked.connect(self.start_scan)
+        filters.addWidget(self.scan_button)
+        device_layout.addLayout(filters)
+        self.list = TouchListWidget()
+        self.list.setVerticalScrollMode(W.QAbstractItemView.ScrollPerPixel)
+        self.list.currentItemChanged.connect(self.update_buttons)
+        self.list.itemActivated.connect(lambda _: self.connect_device() if self.connect_button.isEnabled() else None)
+        device_layout.addWidget(self.list, 1)
+        controls = W.QHBoxLayout()
         self.connect_button = TouchPushButton('Pair / connect')
         self.connect_button.clicked.connect(self.connect_device)
         disconnect = TouchPushButton('Disconnect')
@@ -134,19 +146,42 @@ class BluetoothDialog(W.QDialog):
         self.disconnect_button = disconnect
         self.forget_button = TouchPushButton('Forget device')
         self.forget_button.clicked.connect(self.forget_device)
-        for control in (self.scan_button, self.connect_button, disconnect, self.forget_button):
+        for control in (self.connect_button, disconnect, self.forget_button):
             controls.addWidget(control)
-        layout.addLayout(controls)
-        footer = W.QHBoxLayout()
-        footer.addWidget(W.QLabel('Audio output'))
+        device_layout.addLayout(controls)
+        audio_panel = W.QFrame()
+        audio_panel.setObjectName('devicePanel')
+        audio_layout = W.QVBoxLayout(audio_panel)
+        audio_layout.setContentsMargins(15, 14, 15, 14)
+        audio_layout.setSpacing(14)
+        columns.addWidget(audio_panel, 2)
+        audio_title = W.QLabel('Audio output')
+        audio_title.setObjectName('panelTitle')
+        audio_layout.addWidget(audio_title)
         self.outputs = TouchComboBox()
         self.outputs.setAccessibleName('Audio output')
         self.outputs.activated.connect(self.set_output)
-        footer.addWidget(self.outputs, 1)
-        self.done_button = TouchPushButton('Done')
-        self.done_button.clicked.connect(self.accept)
-        footer.addWidget(self.done_button)
-        layout.addLayout(footer)
+        self.outputs.setMinimumHeight(46)
+        self.outputs.setSizeAdjustPolicy(W.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.outputs.setMinimumContentsLength(14)
+        audio_layout.addWidget(self.outputs)
+        self.volume_label = W.QLabel('Volume')
+        audio_layout.addWidget(self.volume_label)
+        self.volume = TouchSlider(C.Qt.Horizontal)
+        self.volume.setRange(0, 100)
+        self.volume.setMinimumHeight(32)
+        self.volume.setAccessibleName('Speaker volume')
+        self.volume.valueChanged.connect(lambda value: self.volume_label.setText(f'Volume  ·  {value}%'))
+        self.volume.sliderReleased.connect(self.set_volume)
+        audio_layout.addWidget(self.volume)
+        self.mute = TouchPushButton('Mute')
+        self.mute.clicked.connect(self.toggle_mute)
+        audio_layout.addWidget(self.mute)
+        audio_layout.addStretch()
+        hint = W.QLabel('Xbox: hold Pair until the Xbox light flashes rapidly.')
+        hint.setWordWrap(True)
+        hint.setStyleSheet('color:#a8bcb6;font-size:14px;')
+        audio_layout.addWidget(hint)
 
         self.busy = False
         self.refreshing = False
@@ -196,7 +231,12 @@ class BluetoothDialog(W.QDialog):
             paired = devices('Paired')
             connected = devices('Connected')
             found = devices() if self.scan_started else {}
-            return paired, connected, found, audio_outputs()
+            audio = audio_outputs()
+            try:
+                level = command('wpctl', 'get-volume', '@DEFAULT_AUDIO_SINK@', timeout=2)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                level = ''
+            return paired, connected, found, audio, level
 
         self.run('refresh', snapshot)
 
@@ -311,9 +351,20 @@ class BluetoothDialog(W.QDialog):
 
     def set_output(self):
         output_id = self.outputs.currentData()
-        if output_id is not None:
+        if not self.busy and output_id is not None:
             self.operate('Switching audio…', 'Audio output selected.',
                          lambda: command('wpctl', 'set-default', str(output_id)))
+
+    def set_volume(self):
+        if not self.busy:
+            value = str(self.volume.value()) + '%'
+            self.operate('Adjusting volume…', 'Speaker volume updated.',
+                         lambda: command('wpctl', 'set-volume', '-l', '1.0', '@DEFAULT_AUDIO_SINK@', value))
+
+    def toggle_mute(self):
+        if not self.busy:
+            self.operate('Adjusting audio…', 'Speaker mute updated.',
+                         lambda: command('wpctl', 'set-mute', '@DEFAULT_AUDIO_SINK@', 'toggle'))
 
     def operate(self, progress, success, action):
         self.busy = True
@@ -356,7 +407,7 @@ class BluetoothDialog(W.QDialog):
             self.refresh()
         self.update_buttons()
 
-    def show_devices(self, paired, connected, found, audio):
+    def show_devices(self, paired, connected, found, audio, level=''):
         scroll = self.list.verticalScrollBar().value()
         self.list.blockSignals(True)
         entries = {**found, **paired, **connected}
@@ -378,10 +429,18 @@ class BluetoothDialog(W.QDialog):
                 else:
                     self.list.addItem(item)
             item.setText(f'{name}   ·   {status}')
+            kind = self.device_kind(name)
+            item.setIcon(icon({'controller': 'games', 'audio': 'music'}.get(kind, 'settings'),
+                              '#c9e3ab' if address in connected else '#a7bbc4'))
             item.setData(C.Qt.UserRole, (address, address in paired, address in connected))
             item.setData(C.Qt.UserRole + 1, self.device_kind(name))
             item.setHidden(not self.visible_kind(self.device_kind(name)))
         self.list.blockSignals(False)
+        if self.list.currentRow() < 0:
+            first = next((self.list.item(i) for i in range(self.list.count())
+                          if not self.list.item(i).isHidden()), None)
+            if first is not None:
+                self.list.setCurrentItem(first)
         self.list.verticalScrollBar().setValue(scroll)
         current_id, outputs = audio
         if not self.outputs.view().isVisible() and not self.busy:
@@ -389,6 +448,11 @@ class BluetoothDialog(W.QDialog):
             for output_id, name in outputs:
                 self.outputs.addItem(name, output_id)
             self.outputs.setCurrentIndex(self.outputs.findData(current_id))
+        match = re.search(r'Volume:\s*([0-9.]+)', level)
+        if match and not self.volume.isSliderDown() and not self.busy:
+            self.volume.setValue(round(float(match[1]) * 100))
+            self.mute.setText('Unmute' if '[MUTED]' in level else 'Mute')
+        self.update_buttons()
 
     @staticmethod
     def device_kind(name):
@@ -406,6 +470,12 @@ class BluetoothDialog(W.QDialog):
             item = self.list.item(index)
             item.setHidden(not self.visible_kind(item.data(C.Qt.UserRole + 1)))
         self.list.verticalScrollBar().setValue(0)
+        current = self.list.currentItem()
+        if current is None or current.isHidden():
+            first = next((self.list.item(i) for i in range(self.list.count())
+                          if not self.list.item(i).isHidden()), None)
+            if first is not None:
+                self.list.setCurrentItem(first)
         self.update_buttons()
 
     def update_buttons(self):
@@ -420,6 +490,8 @@ class BluetoothDialog(W.QDialog):
         self.disconnect_button.setEnabled(not self.busy and connected)
         self.forget_button.setEnabled(not self.busy and item is not None)
         self.outputs.setEnabled(not self.busy and bool(self.outputs.count()))
+        self.volume.setEnabled(self.outputs.isEnabled())
+        self.mute.setEnabled(self.outputs.isEnabled())
         self.done_button.setEnabled(True)
         self.done_button.setText('Cancel & close' if self.busy else 'Done')
 

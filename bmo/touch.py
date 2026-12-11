@@ -103,6 +103,10 @@ class TouchComboBox(W.QComboBox):
         self.setAttribute(C.Qt.WA_AcceptTouchEvents,True)
         self.view().viewport().setAttribute(C.Qt.WA_AcceptTouchEvents,True)
         self.view().viewport().installEventFilter(self)
+        self.view().setVerticalScrollMode(W.QAbstractItemView.ScrollPerPixel)
+        self.popup_touch_start = None
+        self.popup_touch_scroll = 0
+        self.popup_touch_dragged = False
 
     def event(self,event):
         if event.type() in (C.QEvent.TouchBegin,C.QEvent.TouchUpdate,C.QEvent.TouchEnd):
@@ -111,14 +115,30 @@ class TouchComboBox(W.QComboBox):
         return super().event(event)
 
     def eventFilter(self,watched,event):
-        if watched is self.view().viewport() and event.type() in (
-                C.QEvent.TouchBegin,C.QEvent.TouchUpdate,C.QEvent.TouchEnd):
-            if event.type()==C.QEvent.TouchEnd and event.touchPoints():
-                index=self.view().indexAt(event.touchPoints()[0].pos().toPoint())
-                if index.isValid():
-                    self.setCurrentIndex(index.row());self.hidePopup()
-                    self.activated[int].emit(index.row())
-            event.accept();return True
+        if watched is self.view().viewport():
+            kind = event.type()
+            if kind in (C.QEvent.TouchBegin, C.QEvent.TouchUpdate, C.QEvent.TouchEnd, C.QEvent.TouchCancel):
+                points = event.touchPoints() if kind != C.QEvent.TouchCancel else []
+                bar = self.view().verticalScrollBar()
+                if kind == C.QEvent.TouchBegin and points:
+                    self.popup_touch_start = points[0].pos().y()
+                    self.popup_touch_scroll = bar.value()
+                    self.popup_touch_dragged = False
+                elif kind == C.QEvent.TouchUpdate and points and self.popup_touch_start is not None:
+                    delta = points[0].pos().y() - self.popup_touch_start
+                    self.popup_touch_dragged |= abs(delta) > 10
+                    if self.popup_touch_dragged:
+                        bar.setValue(self.popup_touch_scroll - round(delta))
+                elif kind == C.QEvent.TouchEnd and points and not self.popup_touch_dragged:
+                    index = self.view().indexAt(points[0].pos().toPoint())
+                    if index.isValid():
+                        self.setCurrentIndex(index.row())
+                        self.hidePopup()
+                        self.activated[int].emit(index.row())
+                if kind in (C.QEvent.TouchEnd, C.QEvent.TouchCancel):
+                    self.popup_touch_start = None
+                event.accept()
+                return True
         return super().eventFilter(watched,event)
 
 

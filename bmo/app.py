@@ -28,6 +28,11 @@ from .companion_actions import matching_games
 from .icons import icon
 from .controls import create_controls
 from .artwork import ensure_artwork
+from .voice_audio import VoiceAudio
+from .game_session import GameSession, snapshots
+from .navigation import move_focus, scroll_panel
+from .launch_screen import LaunchScreen
+from .camera import CameraPage
 from .library import SYSTEMS, MEDIA, games, safe_files, retro_command, dolphin_command, media_command, write_retro_config, installed_native
 
 STYLE = '''
@@ -116,7 +121,14 @@ class Face(W.QWidget):
         self.listening = False
         self.thinking = False
         self.speaking = False
+        self.mouth_level = 0.0
+        self.speech_level = None
         self.sleepy = False
+        self.voice_caption = ''
+        self.feedback_text = ''
+        self.feedback_kind = ''
+        self.feedback_until = 0.0
+        self.resting_since = time.monotonic()
         self.next_blink = time.monotonic() + 2
         self.blink_until = 0
         self.gaze=C.QPointF(0,0)
@@ -131,7 +143,14 @@ class Face(W.QWidget):
         if not self.isVisible():
             return
         now = time.monotonic()
-        if now>self.next_look:
+        if self.speaking and self.speech_level is not None:
+            level = self.speech_level(now)
+            self.mouth_level += (level - self.mouth_level) * (.85 if level > self.mouth_level else .7)
+        else:
+            self.mouth_level = 0.0
+        if self.listening or self.speaking:
+            self.target_gaze = C.QPointF(0, 0)
+        elif now>self.next_look:
             self.target_gaze=C.QPointF(random.uniform(-8,8),random.uniform(-3,3))
             self.next_look=now+random.uniform(3,7)
         self.gaze+=(self.target_gaze-self.gaze)*.12
@@ -140,8 +159,30 @@ class Face(W.QWidget):
             self.next_blink = now + random.uniform(2.5, 6)
         self.update()
 
+    def set_voice_state(self, state):
+        if state:
+            self.resting_since = time.monotonic()
+        self.listening = state in ('record', 'tap', 'wake', 'follow-up')
+        self.thinking = state in ('transcribe', 'thinking', 'synthesize')
+        self.speaking = state == 'speak'
+        self.voice_caption = {'record': 'Listening', 'tap': 'Listening', 'wake': 'Listening',
+                              'follow-up': 'Your turn', 'transcribe': 'Thinking',
+                              'thinking': 'Thinking', 'synthesize': 'Thinking',
+                              'speak': 'Speaking'}.get(state, '')
+        if not self.speaking:
+            self.mouth_level = 0.0
+        self.update()
+
+    def show_feedback(self, text, kind):
+        self.feedback_text, self.feedback_kind = text, kind
+        self.feedback_until = time.monotonic() + 2.8
+        if kind == 'happy':
+            self.happy_until = self.feedback_until
+        self.update()
+
     def mousePressEvent(self, event):
         if self.interactive:
+            self.resting_since = time.monotonic()
             self.happy_until = time.monotonic() + 2
             self.update()
             self.tapped.emit()
@@ -166,7 +207,8 @@ class Face(W.QWidget):
         happy = now < self.happy_until
         p.save();p.translate(self.gaze.x(),self.gaze.y()+math.sin(now*.85)*1.4)
         for x in (175, 425):
-            if self.sleepy:
+            if self.sleepy or (self.edge_to_edge and not self.voice_caption and not happy
+                               and now - self.resting_since > 120):
                 p.drawArc(x-23, 112, 46, 20, 180*16, 180*16)
             elif self.thinking:
                 offset = math.sin(now * 2) * 14
@@ -179,10 +221,18 @@ class Face(W.QWidget):
                 p.drawLine(x, 110, x, 143)
         path = G.QPainterPath(C.QPointF(245, 195))
         path.quadTo(300, 247 if happy else 232, 355, 195)
-        if self.listening:
-            p.drawEllipse(C.QRectF(282, 193, 36, 36))
-        elif self.speaking:
-            p.drawEllipse(C.QRectF(267, 193, 66, 17 + 30 * abs(math.sin(now * 11))))
+        if self.speaking and self.mouth_level > .07:
+            height = 16 + 52 * self.mouth_level
+            p.setPen(C.Qt.NoPen)
+            p.setBrush(G.QColor('#173d3d'))
+            p.drawRoundedRect(C.QRectF(257, 207 - height / 2, 86, height), 24, 24)
+            if height > 33:
+                p.setBrush(G.QColor('#da9e92'))
+                p.drawEllipse(C.QRectF(282, 209 + height / 5, 36, height / 6))
+        elif self.listening:
+            p.drawLine(C.QPointF(282, 207), C.QPointF(318, 207))
+        elif self.thinking or (now < self.feedback_until and self.feedback_kind == 'puzzled'):
+            p.drawArc(276, 194, 48, 27, 220*16, 90*16)
         else:
             p.drawPath(path)
         if self.listening:
@@ -195,6 +245,20 @@ class Face(W.QWidget):
             p.drawEllipse(125, 169, 40, 18)
             p.drawEllipse(435, 169, 40, 18)
         p.restore()
+        caption = self.voice_caption
+        if now < self.feedback_until:
+            caption = self.feedback_text
+            if self.feedback_kind == 'heard' and self.thinking:
+                caption = 'Thinking · ' + caption
+        elif self.thinking:
+            caption += '.' * (1 + int(now * 3) % 3)
+        if caption:
+            font = G.QFont('DejaVu Sans', 15)
+            font.setBold(True)
+            p.setFont(font)
+            p.setPen(G.QColor('#173d3d'))
+            p.drawText(C.QRectF(40, 252, 520, 40), C.Qt.AlignCenter,
+                       G.QFontMetrics(font).elidedText(caption, C.Qt.ElideRight, 520))
 
 class PadPoller(C.QObject):
     key = C.pyqtSignal(int)
@@ -208,6 +272,7 @@ class PadPoller(C.QObject):
         self.last = {}
         self.counter = 0
         self.enabled = True
+        self.game_shortcut = False
         try:
             os.environ['PYGAME_HIDE_SUPPORT_PROMPT'] = '1'
             import pygame
@@ -241,7 +306,7 @@ class PadPoller(C.QObject):
             now = time.monotonic()
             for key in sorted(pressed):
                 previous = self.last.get(key)
-                if self.enabled and (previous is None or
+                if (self.enabled or (self.game_shortcut and key == C.Qt.Key_F8)) and (previous is None or
                         (key in self.directions and now - previous > .22)):
                     self.key.emit(key)
                     self.last[key] = now
@@ -279,6 +344,8 @@ class PadPoller(C.QObject):
                 (pg.CONTROLLER_BUTTON_DPAD_DOWN, C.Qt.Key_Down),
                 (pg.CONTROLLER_BUTTON_A, C.Qt.Key_Return),
                 (pg.CONTROLLER_BUTTON_B, C.Qt.Key_Escape),
+                (pg.CONTROLLER_BUTTON_X, C.Qt.Key_F8),
+                (pg.CONTROLLER_BUTTON_Y, C.Qt.Key_F8),
             )
             pressed.update(key for button, key in buttons if pad.get_button(button))
         else:
@@ -322,6 +389,13 @@ class Launcher(W.QMainWindow):
             if not isinstance(self.history,dict):self.history={}
         except (OSError,ValueError):self.history={}
         self.pending_game=None
+        self.launch_title = ''
+        self.launch_origin = None
+        self.launch_probe = None
+        self.pending_resume = None
+        self.game_session = None
+        self.game_dialog = None
+        self.connected_pads = 0
         try:
             self.favorites = set(json.loads(self.favorite_file.read_text()))
         except (OSError, ValueError, TypeError):
@@ -375,26 +449,39 @@ class Launcher(W.QMainWindow):
         self.build_face()
         self.build_settings()
         self.music = MusicPage(self)
+        self.voice_audio = VoiceAudio()
+        self.voice_focus_active = False
+        self.voice_release = C.QTimer(self)
+        self.voice_release.setSingleShot(True)
+        self.voice_release.timeout.connect(lambda: self.set_voice_focus(False))
+        W.QApplication.instance().aboutToQuit.connect(self.voice_audio.close)
         self.stack.addWidget(self.music)
         self.companion = CompanionPage(self.home, self.close_assistant, Face(interactive=False),
                                        self.resolve_assistant_action, self.show_bluetooth)
         self.stack.addWidget(self.companion)
         self.companion.account_changed.connect(self.select_personal_library)
         self.select_personal_library(self.companion.profile_key)
-        self.pc_controls = PCControls(self.home, lambda: self.goto(0))
+        self.pc_controls = PCControls(self.home, self.open_home_hub)
         self.pc_controls.voice_reply.connect(self.companion.announce)
         self.stack.addWidget(self.pc_controls)
-        self.home_controls = HomePage(self.home, lambda: self.goto(0), self.companion.edit_with_keyboard)
+        self.home_controls = HomePage(self.home, self.open_home_hub, self.companion.edit_with_keyboard)
         self.home_controls.voice_reply.connect(self.companion.announce)
         self.stack.addWidget(self.home_controls)
-        self.bedside = BedsidePage(self.home, lambda: self.goto(0), self.companion.speak_reply,
-                                   Face(interactive=False))
+        bedside_face = Face(interactive=False)
+        self.bedside = BedsidePage(self.home, self.open_home_hub, self.companion.speak_reply,
+                                   bedside_face)
         self.stack.addWidget(self.bedside)
-        self.home_controls.set_shortcuts(lambda:self.goto(self.stack.indexOf(self.bedside)),
-                                         lambda:self.goto(self.stack.indexOf(self.pc_controls)))
+        self.voice_faces = (self.small_face, self.full_face, self.companion.face, bedside_face)
+        for face in self.voice_faces:
+            face.speech_level = self.companion.mouth_level
+        self.camera = CameraPage(self.open_home_hub, preview=self.preview)
+        self.stack.addWidget(self.camera)
+        self.build_home_hub()
         self.sleep_page = SleepPage()
         self.sleep_page.woke.connect(self.wake_from_sleep)
         self.stack.addWidget(self.sleep_page)
+        self.launch_screen = LaunchScreen(self.cancel_launch)
+        self.stack.addWidget(self.launch_screen)
         self.build_voice_widget()
         self.clock_timer = C.QTimer(self)
         self.clock_timer.timeout.connect(self.tick)
@@ -416,10 +503,10 @@ class Launcher(W.QMainWindow):
         row.setContentsMargins(1, 1, 1, 1)
         row.setSpacing(3)
         self.voice_mic = TouchPushButton()
-        self.voice_mic.setAccessibleName('Hold to talk to BMO')
+        self.voice_mic.setAccessibleName('Tap or hold to talk to BMO')
         self.voice_mic.setFixedSize(46, 43)
         self.voice_mic.pressed.connect(self.companion.record_from_widget)
-        self.voice_mic.released.connect(self.companion.finish_recording)
+        self.voice_mic.released.connect(self.companion.release_widget_mic)
         expand = button('', self.toggle_assistant)
         expand.setAccessibleName('Expand or close Ask BMO')
         expand.setToolTip('Expand or close Ask BMO')
@@ -430,8 +517,53 @@ class Launcher(W.QMainWindow):
                                        'background:#163a37;border:2px solid #54877a;}')
         row.addWidget(self.voice_mic)
         row.addWidget(expand)
+        self.voice_notice = self.voice_caption = ''
+        self.voice_label = W.QLabel('')
+        self.voice_label.setTextFormat(C.Qt.PlainText)
+        self.voice_label.setStyleSheet('background:#163a37;color:#e4ebd7;border-radius:12px;padding:7px 10px;')
+        row.addWidget(self.voice_label)
+        self.voice_label.hide()
+        self.voice_notice_timer = C.QTimer(self)
+        self.voice_notice_timer.setSingleShot(True)
+        self.voice_notice_timer.timeout.connect(self.clear_voice_notice)
         self.companion.voice_state.connect(self.update_voice_widget)
+        self.companion.audio_focus.connect(self.update_voice_focus)
+        self.companion.feedback.connect(self.show_voice_feedback)
         self.companion.update_controls()
+
+    def update_voice_focus(self, active):
+        if active:
+            self.voice_release.stop()
+            self.set_voice_focus(True)
+        elif self.voice_focus_active and not self.voice_release.isActive():
+            self.voice_release.start(450)
+
+    def set_voice_focus(self, active):
+        if self.voice_focus_active == active or self.preview:
+            return
+        self.voice_focus_active = active
+        self.voice_audio.set_active(active)
+        self.music.voice_focus(active)
+
+    def show_voice_feedback(self, text, kind):
+        for face in self.voice_faces:
+            face.show_feedback(text, kind)
+        self.voice_notice = text if kind != 'heard' else f'Heard: {text}'
+        self.update_voice_caption()
+        self.voice_notice_timer.start(2800)
+
+    def update_voice_caption(self):
+        text = self.voice_notice or self.voice_caption
+        self.voice_label.setText(G.QFontMetrics(self.voice_label.font()).elidedText(text, C.Qt.ElideRight, 220))
+        self.voice_label.setVisible(bool(text))
+        if self.voice_widget.isVisible():
+            self.voice_widget.adjustSize()
+            area = W.QApplication.primaryScreen().geometry()
+            self.voice_widget.move(area.center().x() - self.voice_widget.width() // 2, area.top() + 5)
+
+    def clear_voice_notice(self):
+        self.voice_notice = ''
+        self.update_voice_caption()
 
     def select_personal_library(self, key):
         folder = self.home / '.config/bmo'
@@ -450,19 +582,35 @@ class Launcher(W.QMainWindow):
             self.history = {}
 
     def update_voice_widget(self, state, enabled):
+        for face in self.voice_faces:
+            face.set_voice_state(state)
         color, label = {
             'record': ('#ff9a99', 'Listening. Release to send.'),
+            'tap': ('#ff9a99', 'Listening. Tap again to send now.'),
+            'wake': ('#ff9a99', 'Listening for your request…'),
+            'follow-up': ('#b4ef9b', 'Your turn. Say a follow-up.'),
             'transcribe': ('#edcf7b', 'Transcribing…'),
             'thinking': ('#edcf7b', 'Thinking…'),
             'synthesize': ('#a7cedf', 'Preparing voice…'),
-            'speak': ('#a7cedf', 'Speaking…'),
-        }.get(state, ('#daedd2', 'Hold to talk to BMO' if enabled else 'Microphone unavailable'))
+            'speak': ('#a7cedf', 'Speaking. Tap to interrupt.'),
+        }.get(state, ('#daedd2', 'Tap or hold to talk to BMO' if enabled else 'Microphone unavailable'))
         self.voice_mic.setIcon(icon('mic', color))
         self.voice_mic.setIconSize(C.QSize(25,25))
         self.voice_mic.setToolTip(label)
-        self.voice_mic.setEnabled(enabled)
+        self.voice_mic.setEnabled(enabled or not state)
+        self.voice_caption = {
+            'record': 'Listening', 'tap': 'Listening', 'wake': 'Listening', 'follow-up': 'Your turn',
+            'transcribe': 'Thinking…', 'thinking': 'Thinking…', 'synthesize': 'Thinking…',
+            'speak': 'Speaking',
+        }.get(state, '')
+        if state in ('thinking', 'transcribe', 'synthesize') and self.voice_notice.startswith('Heard: '):
+            self.voice_notice = 'Thinking · ' + self.voice_notice[7:]
+        self.update_voice_caption()
 
     def show_voice_widget(self):
+        if self.stack.currentWidget() is self.launch_screen:
+            self.voice_widget.hide()
+            return
         if hasattr(self, 'sleep_page') and self.stack.currentWidget() is self.sleep_page:
             self.voice_widget.hide()
             return
@@ -545,7 +693,7 @@ class Launcher(W.QMainWindow):
             ('Games', 'games', '#e6ce97', lambda:self.browse('games')),
             ('Music', 'music', '#a8d8b2', lambda:self.goto(4)),
             ('Ask BMO', 'chat', '#c6bae6', lambda:self.goto(5)),
-            ('Home', 'home', '#d5c69a', lambda:self.goto(self.stack.indexOf(self.home_controls))),
+            ('Home', 'home', '#d5c69a', self.open_home_hub),
             ('Desktop', 'desktop', '#adc8db', self.desktop),
             ('Settings', 'settings', '#c7cbbf', lambda:self.goto(3)),
         ]
@@ -566,6 +714,12 @@ class Launcher(W.QMainWindow):
     def toggle_dock(self):
         if self.dock.isVisible():
             self.hide_dock()
+        else:
+            self.show_dock()
+
+    def show_dock(self):
+        if self.dock.isVisible():
+            self.dock_timeout.start(20000)
             return
         self.dock.adjustSize()
         x=(self.home_page.width()-self.dock.width())//2
@@ -694,31 +848,58 @@ class Launcher(W.QMainWindow):
         self.face_page=W.QWidget()
         layout=W.QVBoxLayout(self.face_page)
         layout.setContentsMargins(0,0,0,0)
-        face=Face(edge_to_edge=True)
-        face.tapped.connect(lambda:self.goto(0))
-        layout.addWidget(face)
+        self.full_face = Face(edge_to_edge=True)
+        self.full_face.tapped.connect(lambda:self.goto(0))
+        layout.addWidget(self.full_face)
         self.stack.addWidget(self.face_page)
+
+    def build_home_hub(self):
+        self.home_hub, layout = self.page('Home')
+        grid = W.QGridLayout()
+        grid.setSpacing(16)
+        sections = [
+            (0, 0, 2, 'Lights', 'Control the lamps and brightness', 'light', '#edcd8d',
+             lambda: self.goto(self.stack.indexOf(self.home_controls))),
+            (1, 0, 1, 'Camera', 'View the live camera feed', 'camera', '#9ed9bb',
+             lambda: self.goto(self.stack.indexOf(self.camera))),
+            (1, 1, 1, 'Find iPhone', 'Play a sound on your saved phone', 'phone', '#b4ccdf',
+             self.home_controls.ring_phone),
+            (2, 0, 1, 'Bedside', 'Clock, alarm and timer', 'moon', '#d0c2ea',
+             lambda: self.goto(self.stack.indexOf(self.bedside))),
+            (2, 1, 1, 'PC shortcuts', 'Open apps on your Windows PC', 'desktop', '#a9cdbb',
+             lambda: self.goto(self.stack.indexOf(self.pc_controls))),
+        ]
+        for row, column, span, title, subtitle, mark, color, action in sections:
+            grid.addWidget(SettingsCard(title, subtitle, mark, color, action), row, column, 1, span)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+        layout.addWidget(scroll_panel(grid), 1)
+
+    def open_home_hub(self):
+        self.goto(self.stack.indexOf(self.home_hub))
 
     def build_settings(self):
         self.settings, layout = self.page('Settings')
-        layout.setAlignment(C.Qt.AlignTop)
         grid = W.QGridLayout()
         grid.setSpacing(18)
         for row,col,title,subtitle,mark,color,callback in [
             (0,0,'Controllers & audio','Bluetooth controllers, speakers, and headphones','games','#e6ce92',self.show_bluetooth),
             (0,1,'Library & files','Your games, media, and saved adventures','desktop','#b1d0e0',lambda:self.open_path(self.data)),
             (1,0,'System check','Display, sound, and connection details','settings','#9ed1b1',self.diagnostics),
-            (1,1,'Power','Restart or shut down safely','home','#e2b1a2',self.power)]:
+            (1,1,'Power','Restart or shut down safely','home','#e2b1a2',self.power),
+            (2,0,'Sleep','Tap the screen to wake BMO','moon','#c8bce7',self.sleep_now),
+            (2,1,'Emulator controls','Button mappings and RetroArch settings','games','#e6ce92',self.retro_settings)]:
             grid.addWidget(SettingsCard(title,subtitle,mark,color,callback),row,col)
-        layout.addLayout(grid)
-        layout.addWidget(button('Sleep BMO · tap screen to wake', self.sleep_now))
-        layout.addWidget(button('Emulator controls & mapping', self.retro_settings))
+        layout.addWidget(scroll_panel(grid), 1)
         self.system_status=W.QLabel('');self.system_status.setStyleSheet('font-size:14px;color:#a9c4b6;padding:12px;');layout.addWidget(self.system_status)
 
     def tick(self):
         try:free=shutil.disk_usage(self.home).free//(1024**3)
         except OSError:free='—'
         pads=len(self.pad.pads)
+        if pads > self.connected_pads and hasattr(self, 'voice_notice_timer') and self.proc is None:
+            self.show_voice_feedback('Controller connected', 'happy')
+        self.connected_pads = pads
         self.system_status.setText(f'{free} GB free   ·   {pads} controller'+('s' if pads!=1 else '')+' connected')
 
     def sleep_now(self):
@@ -726,6 +907,8 @@ class Launcher(W.QMainWindow):
             W.QMessageBox.information(self, 'Sleep BMO', 'Save and exit your game or media player before putting BMO to sleep.')
             return
         self.companion.stop_audio()
+        self.companion.voice_suspended = True
+        self.companion.update_controls()
         self.sleep_faces = [face for face in self.findChildren(Face) if face.timer.isActive()]
         for face in self.sleep_faces:
             face.timer.stop()
@@ -734,6 +917,8 @@ class Launcher(W.QMainWindow):
         self.sleep_page.wake_button.setFocus()
 
     def wake_from_sleep(self):
+        self.companion.voice_suspended = False
+        self.companion.update_controls()
         for face in getattr(self, 'sleep_faces', []):
             face.timer.start(50)
         self.sleep_faces = []
@@ -833,9 +1018,13 @@ class Launcher(W.QMainWindow):
         if item is None: return
         self.launch_entry(item.data(C.Qt.UserRole), media=self.mode == 'media')
 
-    def launch_entry(self, selection, *, media=False):
+    def launch_entry(self, selection, *, media=False, snapshot_slot=None):
+        if self.proc is not None:
+            return
         title, system, entry = selection
         self.pending_game = None if media else self.entry_key(selection)
+        self.launch_title = '' if media else title
+        self.pending_resume = snapshot_slot
         try:
             if media:
                 self.start_external(media_command(entry), 'media')
@@ -847,9 +1036,26 @@ class Launcher(W.QMainWindow):
                 create_controls(self.home, hidden=self.controls_hidden, analog=system=='N64')
                 self.start_external(retro_command(entry, self.retro_config), 'retroarch')
         except (OSError, ValueError) as exc:
+            self.pending_game = self.pending_resume = None
+            self.launch_title = ''
             W.QMessageBox.warning(self, 'Unable to play', str(exc))
 
     def resolve_assistant_action(self, action, argument):
+        if action == 'system_volume':
+            return 'Adjusting BMO’s volume.', lambda: self.change_volume(argument)
+        if action in ('pause_game', 'resume_game', 'save_game'):
+            if self.game_session is None:
+                return 'There’s no RetroArch game open right now.', None
+            if action == 'save_game':
+                return 'I’ll pause and check the save.', self.save_current_game
+            if action == 'pause_game':
+                return 'Pausing the game.', self.external_menu
+            return 'Resuming the game.', self.resume_current_game
+        if action in ('game_night', 'good_night'):
+            if self.proc is not None:
+                return 'Save and close your current game or media first.', None
+            return ('Opening recently played games and turning on the lights.', self.game_night) if action == 'game_night' else (
+                'Pausing Spotify and asking the lights to turn off. Good night.', self.good_night)
         if action == 'sleep':
             return 'Going to sleep. Tap the screen to wake me.', self.sleep_now
         if action in ('lights_all_on','lights_all_off'):
@@ -873,8 +1079,14 @@ class Launcher(W.QMainWindow):
             return self.music.assistant_command('playlist', argument)
         if self.proc is not None:
             return 'A game or player is open. Save your progress and return to BMO first.', None
+        if action == 'menu':
+            return 'Hello there! Here’s the menu. What are we playing today?', self.open_main_menu
         if action == 'home':
-            return 'Opening your home controls.', lambda: self.goto(self.stack.indexOf(self.home_controls))
+            return 'Opening Home.', self.open_home_hub
+        if action == 'lights':
+            return 'Opening your lights.', lambda: self.goto(self.stack.indexOf(self.home_controls))
+        if action == 'camera':
+            return 'Opening the camera.', lambda: self.goto(self.stack.indexOf(self.camera))
         if action == 'bedside':
             return 'Good night. Opening bedside mode.', lambda: self.goto(self.stack.indexOf(self.bedside))
         if action == 'find_phone':
@@ -887,14 +1099,68 @@ class Launcher(W.QMainWindow):
             return 'Opening the Pi desktop.', self.desktop
         entries = [(entry.title, entry.system, entry) for entry in games(self.data / 'roms')]
         entries += [(title, 'NATIVE', [exe]) for title, exe in installed_native()]
-        choices = matching_games(argument, entries)
+        choices = matching_games('kirby super star ultra', entries) if argument == 'kirby' else []
+        if not choices:
+            choices = matching_games(argument, entries)
         if not choices:
             return 'I couldn’t find that game in your library. Try its full title.', None
         if len(choices) > 1:
             names = ', or '.join(title for title, _, _ in choices[:3])
             return f'Which game did you mean? I found {names}.', None
         title, _, _ = choices[0]
+        if action == 'continue_game':
+            return f'Checking snapshots for {title}.', lambda: self.offer_snapshot(choices[0])
         return f'Opening {title}.', lambda: self.launch_entry(choices[0])
+
+    def change_volume(self, argument):
+        sink = '@DEFAULT_AUDIO_SINK@'
+        steps = {'up': '10%+', 'down': '10%-'}
+        args = (['set-mute', sink, '1' if argument == 'mute' else '0'] if argument in ('mute', 'unmute')
+                else ['set-volume', '-l', '1.0', sink, steps.get(argument, argument + '%')])
+        proc = C.QProcess(self)
+        def finished(code, _):
+            proc.deleteLater()
+            if code:
+                self.show_voice_feedback('Volume control unavailable', 'puzzled')
+        proc.finished.connect(finished)
+        proc.errorOccurred.connect(lambda error: finished(-1, None) if error == C.QProcess.FailedToStart else None)
+        proc.start('wpctl', args)
+
+    def game_night(self):
+        self.home_controls.all_lights('home_all_on')
+        self.browse('games')
+        self.open_console('recent')
+
+    def good_night(self):
+        self.music.client.send('pause')
+        self.home_controls.all_lights('home_all_off')
+        self.sleep_now()
+
+    def offer_snapshot(self, selection):
+        _, system, entry = selection
+        available = snapshots(self.data / 'states', entry.path.stem) if system not in ('NATIVE', 'WII') else {}
+        if not available:
+            self.show_voice_feedback('No snapshot yet. Opening the game.', 'heard')
+            self.launch_entry(selection)
+            return
+        slot = max(available.values())[2]
+        dialog = W.QMessageBox(self)
+        dialog.setWindowTitle('Continue game')
+        dialog.setText(f'Use the latest saved snapshot for {selection[0]}?')
+        use = dialog.addButton('Continue from snapshot', W.QMessageBox.AcceptRole)
+        normal = dialog.addButton('Open without snapshot', W.QMessageBox.ActionRole)
+        dialog.addButton(W.QMessageBox.Cancel)
+        dialog.setDefaultButton(use)
+        dialog.exec_()
+        if dialog.clickedButton() is use:
+            self.launch_entry(selection, snapshot_slot=slot)
+        elif dialog.clickedButton() is normal:
+            self.launch_entry(selection)
+
+    def open_main_menu(self):
+        if self.stack.currentWidget() is not self.home_page or not self.isVisible():
+            self.goto(0)
+        self.show_dock()
 
     def start_external(self, command, kind):
         if self.preview:
@@ -904,21 +1170,91 @@ class Launcher(W.QMainWindow):
             return
         exe = shutil.which(command[0])
         if not exe:
+            self.pending_game = self.pending_resume = None
+            self.launch_title = ''
             W.QMessageBox.warning(self, 'App unavailable', command[0] + ' is not installed. Run the installer again.')
             return
         self.external_kind = kind
-        self.active_rom = Path(command[-1]) if kind == 'retroarch' else None
+        self.active_rom = Path(command[-1]) if kind == 'retroarch' and '-L' in command else None
         self.closing = False
         self.proc = C.QProcess(self)
+        if kind == 'retroarch' and self.active_rom is not None:
+            self.game_session = GameSession(self.proc, self.home / '.config/bmo/app-output.log',
+                                            self.data / 'states', self.active_rom)
         self.proc.setProgram(exe)
         self.proc.setArguments(command[1:])
         self.proc.setWorkingDirectory(str(self.home))
+        self.proc.setProcessChannelMode(C.QProcess.MergedChannels)
         self.proc.setStandardOutputFile(str(self.home / '.config/bmo/app-output.log'), C.QIODevice.Append)
-        self.proc.setStandardErrorFile(str(self.home / '.config/bmo/app-output.log'), C.QIODevice.Append)
-        self.proc.started.connect(self.external_started)
+        self.proc.started.connect(self.wait_for_game_window)
         self.proc.finished.connect(self.external_finished)
         self.proc.errorOccurred.connect(self.external_error)
-        self.proc.start()
+        if self.launch_title and self.pending_game:
+            self.launch_origin = self.stack.currentIndex()
+            title = self.launch_title
+            self.launch_screen.begin(title, self.arcade.box_art(title))
+            self.goto(self.stack.indexOf(self.launch_screen))
+            process = self.proc
+            C.QTimer.singleShot(160, lambda: process.start() if self.proc is process and not self.closing else None)
+        else:
+            self.proc.start()
+
+    def wait_for_game_window(self):
+        process = self.proc
+        if self.launch_origin is None:
+            self.external_started()
+            return
+        if W.QApplication.platformName() != 'xcb' or not shutil.which('xdotool'):
+            C.QTimer.singleShot(900, lambda: self.finish_launch(process))
+            return
+        C.QTimer.singleShot(350, lambda: self.probe_game_window(process))
+
+    def probe_game_window(self, process):
+        if self.proc is not process or self.launch_origin is None or self.closing:
+            return
+        probe = C.QProcess(self)
+        self.launch_probe = probe
+
+        def checked(code, _):
+            probe.deleteLater()
+            if self.launch_probe is probe:
+                self.launch_probe = None
+            if self.proc is not process or self.closing:
+                return
+            if code == 0 and bytes(probe.readAllStandardOutput()).strip():
+                if self.game_session is not None:
+                    self.game_session.status(lambda _: self.finish_launch(process))
+                else:
+                    self.finish_launch(process)
+            else:
+                C.QTimer.singleShot(220, lambda: self.probe_game_window(process))
+
+        probe.finished.connect(checked)
+        probe.errorOccurred.connect(lambda error: checked(-1, None) if error == C.QProcess.FailedToStart else None)
+        probe.start('xdotool', ['search', '--onlyvisible', '--pid', str(process.processId())])
+
+    def finish_launch(self, process):
+        if self.proc is process and not self.closing:
+            origin, self.launch_origin = self.launch_origin, None
+            if origin is not None:
+                self.hide()
+                self.stack.setCurrentIndex(origin)
+            self.external_started()
+
+    def cancel_launch(self):
+        if self.launch_origin is None or self.proc is None or self.closing:
+            return
+        self.closing = True
+        self.launch_screen.cancel.setEnabled(False)
+        process = self.proc
+        if process.state() == C.QProcess.NotRunning:
+            self.external_finished(0, C.QProcess.NormalExit)
+        else:
+            if self.game_session is not None and process.state() == C.QProcess.Running:
+                self.game_session.command('QUIT')
+            else:
+                process.terminate()
+            C.QTimer.singleShot(4000, lambda: self.stop_timeout(process))
 
     def external_started(self):
         if self.pending_game:
@@ -927,6 +1263,7 @@ class Launcher(W.QMainWindow):
             tmp=self.history_file.with_suffix('.tmp');tmp.write_text(json.dumps(self.history),encoding='utf-8');tmp.replace(self.history_file)
             self.pending_game=None
         self.pad.enabled = False
+        self.pad.game_shortcut = self.game_session is not None
         self.hide()
         self.show_voice_widget()
         self.menu_button.setVisible(self.external_kind in ('retroarch', 'media'))
@@ -935,6 +1272,10 @@ class Launcher(W.QMainWindow):
         self.position_overlay()
         self.overlay.show()
         C.QTimer.singleShot(1000, self.raise_overlay)
+        slot, self.pending_resume = self.pending_resume, None
+        if slot is not None and self.game_session is not None:
+            self.game_session.resume_snapshot(slot, lambda ok: self.show_voice_feedback(
+                'Snapshot load requested' if ok else 'Snapshot could not be loaded', 'heard' if ok else 'puzzled'))
 
     def toggle_touch_controls(self):
         if self.proc is None or self.external_kind!='retroarch':return
@@ -973,10 +1314,18 @@ class Launcher(W.QMainWindow):
     def external_finished(self, code, status):
         if self.proc is None: return
         proc, self.proc = self.proc, None
+        self.game_session = None
+        self.pad.game_shortcut = False
+        self.pending_resume = None
+        self.pending_game = None
+        self.launch_title = ''
+        origin, self.launch_origin = self.launch_origin, None
+        if self.game_dialog is not None:
+            self.game_dialog.reject()
         proc.deleteLater()
         was_closing = self.closing
         self.closing = False
-        self.goto(0)
+        self.goto(0 if origin is None else origin)
         if code and not was_closing:
             W.QMessageBox.warning(self, 'App closed', 'The app exited with code ' + str(code) +
                                   '. Details: ~/.config/bmo/app-output.log')
@@ -986,6 +1335,9 @@ class Launcher(W.QMainWindow):
             existing = getattr(self, 'bluetooth_dialog', None)
             if existing is not None:existing.reject()
             self.goto(0)
+            return
+        if self.game_session is not None and self.game_session.pending is not None:
+            self.show_voice_feedback('Wait for the game control to finish', 'puzzled')
             return
         self.overlay.hide()
         dialog=W.QDialog(self,C.Qt.Dialog|C.Qt.FramelessWindowHint|C.Qt.WindowStaysOnTopHint)
@@ -1001,6 +1353,8 @@ class Launcher(W.QMainWindow):
         center=W.QApplication.primaryScreen().geometry().center()
         dialog.move(center-C.QPoint(220,105))
         if dialog.exec_()!=W.QDialog.Accepted:
+            if self.game_session is not None:
+                self.resume_current_game()
             self.overlay.show();self.overlay.raise_();return
         self.closing = True
         proc = self.proc
@@ -1032,52 +1386,135 @@ class Launcher(W.QMainWindow):
                     client.sendall(b'{"command":["cycle","pause"]}\n')
             except OSError as exc:
                 W.QMessageBox.warning(self.overlay, 'Pause unavailable', str(exc))
-        elif self.external_kind == 'retroarch':
-            self.proc.write(b'MENU_TOGGLE\n')
-            dialog = W.QDialog(self.overlay, C.Qt.Dialog | C.Qt.WindowStaysOnTopHint)
-            dialog.setWindowTitle('Game controls')
-            dialog.setMinimumWidth(480)
-            dialog.setStyleSheet('QDialog{background:#132825;} QPushButton{background:#243d35;'
-                                'border:1px solid #3c5749;border-radius:12px;min-height:30px;'
-                                'padding:8px 14px;text-align:center;} QLabel{background:transparent;}')
-            layout = W.QVBoxLayout(dialog)
-            heading = W.QLabel('Game paused')
-            heading.setStyleSheet('font-size:25px;font-weight:bold;')
-            layout.addWidget(heading)
-            layout.addWidget(W.QLabel('Game volume'))
-            volume = TouchSlider(C.Qt.Horizontal)
-            volume.setRange(0, 100)
-            try:
-                import subprocess
-                output = subprocess.check_output(['wpctl', 'get-volume', '@DEFAULT_AUDIO_SINK@'],
-                                                 timeout=2, text=True)
-                volume.setValue(round(float(output.split()[1]) * 100))
-            except (OSError, ValueError, IndexError, subprocess.SubprocessError):
-                volume.setValue(50)
-            volume.sliderReleased.connect(lambda: C.QProcess.startDetached(
-                'wpctl', ['set-volume', '@DEFAULT_AUDIO_SINK@', f'{volume.value()}%']))
-            layout.addWidget(volume)
-            snapshots=W.QHBoxLayout()
-            for text, command in [('Save snapshot', 'SAVE_STATE'), ('Load snapshot', 'LOAD_STATE')]:
-                control = button(text, lambda checked=False, cmd=command: self.proc.write((cmd + '\n').encode()))
-                snapshots.addWidget(control)
-            layout.addLayout(snapshots)
-            note = W.QLabel('Snapshots keep this exact moment. Use the game’s own Save menu for a normal game save.')
-            note.setWordWrap(True)
-            note.setStyleSheet('font-size:14px;color:#b9cec2;')
-            layout.addWidget(note)
-            layout.addWidget(button('Show touch buttons' if self.controls_hidden else 'Hide touch buttons',
-                                    lambda: (self.toggle_touch_controls(), dialog.accept())))
-            layout.addWidget(button('Controller & speaker Bluetooth', self.show_bluetooth))
-            resume=button('Resume game', dialog.accept)
-            resume.setStyleSheet('background:#c8dcb3;color:#172a20;border:0;font-weight:bold;text-align:center;')
-            layout.addWidget(resume)
-            layout.addWidget(button('Return home', lambda: dialog.done(2)))
-            result = dialog.exec_()
-            if self.proc is not None:
-                self.proc.write(b'MENU_TOGGLE\n')
+        elif self.game_session is not None:
+            if self.game_dialog is not None or self.game_session.pending is not None:
+                return
+            session = self.game_session
+            session.set_paused(True, lambda ok: self.show_game_controls(session, ok))
+
+    def save_current_game(self):
+        session = self.game_session
+        if session is None:
+            return
+        if session.pending is not None:
+            self.show_voice_feedback('Game controls are busy', 'puzzled')
+            return
+        if self.game_dialog is not None:
+            self.game_dialog.setEnabled(False)
+
+        def saved(path):
+            if self.game_session is not session:
+                return
+            message = 'Saved' if path else 'I couldn’t verify the snapshot. Keep the game open.'
+            self.show_game_controls(session, paused)
+            if self.game_dialog is not None:
+                self.game_dialog.setEnabled(True)
+                self.game_dialog.status.setText(message)
+            self.show_voice_feedback(message, 'happy' if path else 'puzzled')
+            self.companion.announce(message)
+
+        def after_pause(ok):
+            nonlocal paused
+            paused = ok
+            if self.game_session is session:
+                session.save(saved)
+
+        paused = False
+        session.set_paused(True, after_pause)
+
+    def resume_current_game(self):
+        if self.game_dialog is not None and self.game_dialog.isEnabled():
+            self.game_dialog.accept()
+        elif self.game_session is not None:
+            self.game_session.set_paused(False, self.report_resume)
+
+    def report_resume(self, ok):
+        if not ok and self.game_session is not None:
+            self.show_voice_feedback('Couldn’t verify resume', 'puzzled')
+
+    def show_game_controls(self, session, paused):
+        if self.game_session is not session or self.game_dialog is not None:
+            return
+        flags = C.Qt.Dialog | C.Qt.WindowStaysOnTopHint
+        if W.QApplication.platformName() == 'xcb':
+            flags |= C.Qt.X11BypassWindowManagerHint
+        dialog = W.QDialog(None, flags)
+        self.game_dialog = dialog
+        dialog.setWindowTitle('Game controls')
+        dialog.setFixedWidth(490)
+        dialog.setStyleSheet('QDialog{background:#132825;border:2px solid #54877a;} '
+                             'QPushButton{text-align:center;} QLabel{background:transparent;}')
+        layout = W.QVBoxLayout(dialog)
+        dialog.status = W.QLabel('Game paused' if paused else 'Pause could not be verified')
+        dialog.status.setStyleSheet('font-size:23px;font-weight:bold;')
+        dialog.status.setWordWrap(True)
+        layout.addWidget(dialog.status)
+        resume = button('Resume', dialog.accept, 'yellow')
+        save = button('Save snapshot', self.save_current_game)
+        talk = button('Talk to BMO', self.companion.tap_to_talk)
+        exit_game = button('Exit game', lambda: dialog.done(2))
+        for controls in ((resume, save), (talk, exit_game)):
+            row = W.QHBoxLayout()
+            for control in controls:
+                row.addWidget(control, 1)
+            layout.addLayout(row)
+        layout.addWidget(W.QLabel('Volume'))
+        volume = TouchSlider(C.Qt.Horizontal)
+        volume.setRange(0, 100)
+        current = VoiceAudio.tool('wpctl', 'get-volume', '@DEFAULT_AUDIO_SINK@')
+        try:
+            volume.setValue(round(float(current.split()[1]) * 100))
+        except (AttributeError, ValueError, IndexError):
+            volume.setValue(50)
+        volume.sliderReleased.connect(lambda: self.change_volume(str(volume.value())))
+        layout.addWidget(volume)
+        tools = W.QHBoxLayout()
+        touch = button('Touch buttons', self.toggle_touch_controls)
+        devices = button('Bluetooth', self.show_bluetooth)
+        load = button('Load snapshot', self.load_current_snapshot)
+        for control in (touch, devices, load):
+            tools.addWidget(control)
+        layout.addLayout(tools)
+        dialog.controls = [resume, save, talk, exit_game, volume, touch, devices, load]
+        dialog.volume = volume
+
+        def closed(result):
+            self.game_dialog = None
+            dialog.deleteLater()
+            if self.game_session is not session:
+                return
+            self.pad.enabled = False
+            self.overlay.show()
             if result == 2:
                 self.request_home()
+            else:
+                session.set_paused(False, self.report_resume)
+
+        dialog.finished.connect(closed)
+        self.overlay.hide()
+        dialog.adjustSize()
+        screen = W.QApplication.primaryScreen().availableGeometry()
+        dialog.move(screen.center() - dialog.rect().center())
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+        resume.setFocus()
+        self.pad.enabled = True
+
+    def load_current_snapshot(self):
+        session = self.game_session
+        dialog = self.game_dialog
+        if session is None or dialog is None or session.pending is not None:
+            return
+        available = snapshots(session.state_root, session.rom.stem)
+        if not available:
+            dialog.status.setText('No manual snapshot for this game yet.')
+            return
+        if W.QMessageBox.question(dialog, 'Load snapshot', 'Replace the current moment with the latest snapshot?',
+                                  W.QMessageBox.Yes | W.QMessageBox.No, W.QMessageBox.No) == W.QMessageBox.Yes:
+            session.resume_snapshot(max(available.values())[2], lambda ok: dialog.status.setText(
+                'Snapshot load requested' if ok else 'Snapshot could not be loaded')
+                if self.game_dialog is dialog else None)
 
     def desktop(self):
         self.pad.enabled = False
@@ -1119,26 +1556,87 @@ class Launcher(W.QMainWindow):
         elif box.clickedButton() == restart: C.QProcess.startDetached('systemctl', ['reboot'])
 
     def pad_key(self, key):
+        if self.stack.currentWidget() is self.launch_screen:
+            if key == C.Qt.Key_Escape:
+                self.cancel_launch()
+            return
         if hasattr(self, 'sleep_page') and self.stack.currentWidget() is self.sleep_page:
             self.wake_from_sleep()
             return
+        modal = W.QApplication.activeModalWidget()
+        active = W.QApplication.activeWindow()
+        auxiliary = modal or (active if isinstance(active, W.QDialog) and active is not self.game_dialog else None)
+        dialog = self.game_dialog
+        if dialog is not None and auxiliary is None:
+            if not dialog.isEnabled():
+                return
+            if key == C.Qt.Key_F8:
+                self.companion.tap_to_talk()
+            elif key == C.Qt.Key_Escape:
+                dialog.accept()
+            elif key in PadPoller.directions:
+                focused = W.QApplication.focusWidget()
+                if focused is dialog.volume and key in (C.Qt.Key_Left, C.Qt.Key_Right):
+                    dialog.volume.setValue(dialog.volume.value() + (10 if key == C.Qt.Key_Right else -10))
+                    self.change_volume(str(dialog.volume.value()))
+                else:
+                    controls = dialog.controls
+                    index = controls.index(focused) if focused in controls else 0
+                    offset = -1 if key in (C.Qt.Key_Up, C.Qt.Key_Left) else 1
+                    controls[(index + offset) % len(controls)].setFocus()
+            elif key == C.Qt.Key_Return:
+                focused = W.QApplication.focusWidget()
+                if focused in dialog.controls and isinstance(focused, W.QPushButton):
+                    focused.click()
+            return
+        if key == C.Qt.Key_F8:
+            if self.game_session is not None:
+                self.external_menu()
+            elif self.proc is None and self.isVisible():
+                self.companion.tap_to_talk()
+            return
+        if self.stack.currentWidget() is self.home_page and self.dock.isVisible() and key in PadPoller.directions:
+            self.keyPressEvent(G.QKeyEvent(C.QEvent.KeyPress, key, C.Qt.NoModifier))
+            return
+        if auxiliary is not None and key == C.Qt.Key_Escape:
+            auxiliary.reject()
+            return
+        surface = auxiliary or self.stack.currentWidget()
+        controller_pages = (self.home_hub, self.home_controls, self.camera, self.pc_controls, self.settings,
+                            self.music, self.companion, self.bedside)
+        if ((auxiliary is not None or self.isVisible()) and (surface in controller_pages or auxiliary is not None)
+                and key in PadPoller.directions and move_focus(surface, key)):
+            return
         target = W.QApplication.focusWidget() or self
+        if key == C.Qt.Key_Return and isinstance(target, W.QComboBox) and not target.view().isVisible():
+            target.showPopup()
+            return
+        if key == C.Qt.Key_Return and isinstance(target, W.QAbstractButton):
+            target.click()
+            return
         W.QApplication.sendEvent(target, G.QKeyEvent(C.QEvent.KeyPress, key, C.Qt.NoModifier))
         W.QApplication.sendEvent(target, G.QKeyEvent(C.QEvent.KeyRelease, key, C.Qt.NoModifier))
 
     def keyPressEvent(self, event):
         key = event.key()
+        if self.stack.currentWidget() is self.launch_screen:
+            if key == C.Qt.Key_Escape:
+                self.cancel_launch()
+            return
         if self.stack.currentIndex() == 0 and not self.dock.isVisible() and key in (C.Qt.Key_Return,C.Qt.Key_Enter,C.Qt.Key_Space):
             self.toggle_dock()
         elif key == C.Qt.Key_Escape:
               if self.stack.currentIndex()==1:self.browser_back()
               elif self.stack.currentWidget() is self.companion:self.close_assistant()
+              elif self.stack.currentWidget() in (self.home_controls, self.camera, self.bedside, self.pc_controls):
+                  self.open_home_hub()
               else:self.goto(0)
-        elif self.stack.currentIndex() == 0 and key in (C.Qt.Key_Left, C.Qt.Key_Right, C.Qt.Key_Up, C.Qt.Key_Down):
+        elif self.stack.currentIndex() == 0 and self.dock.isVisible() and key in PadPoller.directions:
             focused = W.QApplication.focusWidget()
             index = self.home_buttons.index(focused) if focused in self.home_buttons else 0
             delta = {C.Qt.Key_Left:-1, C.Qt.Key_Right:1, C.Qt.Key_Up:-3, C.Qt.Key_Down:3}[key]
             self.home_buttons[(index + delta) % len(self.home_buttons)].setFocus()
+            self.dock_timeout.start(20000)
         else:
             super().keyPressEvent(event)
 
@@ -1153,7 +1651,7 @@ def main():
     parser.add_argument('--home')
     parser.add_argument('--screenshot')
     parser.add_argument('--resume-game', help=argparse.SUPPRESS)
-    parser.add_argument('--mode',choices=['home','menu','games','spotify','settings','ask','pc','house','bedside','aidot','desktop','bluetooth','sleep'],default='home')
+    parser.add_argument('--mode',choices=['home','menu','games','spotify','settings','ask','pc','house','lights','camera','bedside','aidot','desktop','bluetooth','sleep'],default='home')
     args = parser.parse_args()
     app = W.QApplication(sys.argv[:1])
     app.setApplicationName('bmo-home')
@@ -1194,7 +1692,9 @@ def main():
             C.QTimer.singleShot(100, window.show_bluetooth)
         elif mode=='ask' and window.proc is None:window.goto(5)
         elif mode=='pc' and window.proc is None:window.goto(window.stack.indexOf(window.pc_controls))
-        elif mode in ('house', 'aidot') and window.proc is None:
+        elif mode == 'house' and window.proc is None:window.open_home_hub()
+        elif mode == 'camera' and window.proc is None:window.goto(window.stack.indexOf(window.camera))
+        elif mode in ('lights', 'aidot') and window.proc is None:
             window.goto(window.stack.indexOf(window.home_controls))
             if mode == 'aidot':
                 C.QTimer.singleShot(500, window.home_controls.pair)

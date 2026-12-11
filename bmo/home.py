@@ -3,10 +3,68 @@ from .touch import TouchSlider
 """Independent AiDot lights and Apple Find My entry point."""
 import json
 import os
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from PyQt5 import QtCore as C, QtGui as G, QtWidgets as W
 from .touch import TouchPushButton
+from .icons import icon
+
+
+class LightTileDelegate(W.QStyledItemDelegate):
+    def sizeHint(self, option, index):
+        return self.parent().gridSize()
+
+    def paint(self, painter, option, index):
+        painter.save()
+        painter.setRenderHint(G.QPainter.Antialiasing)
+        rect = C.QRectF(option.rect).adjusted(4, 4, -4, -4)
+        state = index.data(C.Qt.UserRole + 1)
+        selected = bool(option.state & W.QStyle.State_Selected)
+        focused = selected and self.parent().hasFocus()
+        accent = G.QColor({'on': '#f2cf87', 'off': '#a4bdbb'}.get(state, '#8190a1'))
+        gradient = G.QLinearGradient(rect.topLeft(), rect.bottomRight())
+        gradient.setColorAt(0, G.QColor('#38382e' if state == 'on' else '#263440'))
+        gradient.setColorAt(1, G.QColor('#171e2b'))
+        painter.setBrush(gradient)
+        painter.setPen(G.QPen(accent if focused else G.QColor('#76988b' if selected else '#3b4654'),
+                              3 if focused else 1))
+        painter.drawRoundedRect(rect, 19, 19)
+        icon('light', accent.name()).paint(painter, int(rect.left()) + 16, int(rect.top()) + 14, 35, 35)
+        painter.setPen(accent)
+        font = G.QFont('DejaVu Sans', 11, G.QFont.DemiBold)
+        painter.setFont(font)
+        state_text = {'on': 'On', 'off': 'Off'}.get(state, 'Unavailable')
+        percent = index.data(C.Qt.UserRole + 2)
+        status = f'{state_text}  Â·  {percent}%' if state == 'on' else state_text
+        painter.drawText(C.QRectF(rect.left() + 60, rect.top() + 12, rect.width() - 75, 38),
+                         C.Qt.AlignVCenter, status)
+        font.setPointSize(16)
+        painter.setFont(font)
+        painter.setPen(G.QColor('#f5f0e5'))
+        name = G.QFontMetrics(font).elidedText(index.data(C.Qt.DisplayRole), C.Qt.ElideRight,
+                                               max(1, int(rect.width()) - 36))
+        painter.drawText(rect.adjusted(18, 54, -18, -16), C.Qt.AlignVCenter, name)
+        painter.restore()
+
+
+class LightGrid(TouchListWidget):
+    def __init__(self):
+        super().__init__()
+        self.setViewMode(W.QListView.IconMode)
+        self.setMovement(W.QListView.Static)
+        self.setResizeMode(W.QListView.Adjust)
+        self.setWrapping(True)
+        self.setVerticalScrollMode(W.QAbstractItemView.ScrollPerPixel)
+        self.setHorizontalScrollBarPolicy(C.Qt.ScrollBarAlwaysOff)
+        self.setItemDelegate(LightTileDelegate(self))
+        self.setStyleSheet('background:transparent;border:0;padding:0;')
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        width = self.contentsRect().width() - self.verticalScrollBar().sizeHint().width() - 12
+        columns = 2 if width >= 600 else 1
+        self.setGridSize(C.QSize(max(1, width // columns), 148))
 
 
 class HomePage(W.QWidget):
@@ -34,6 +92,9 @@ class HomePage(W.QWidget):
             #homeControls { background:#10131d; }
             QLabel { background:transparent; color:#a9c1b8; }
             QPushButton { text-align:center; }
+            QPushButton#homeTile { background:#24313e;border:1px solid #455664;border-radius:16px;
+                min-height:51px;font-size:17px;font-weight:600; }
+            QPushButton#homeTile:focus { background:#334c44;border:3px solid #d3e6bd; }
             QListWidget { background:transparent; border:0; padding:0; }
             QListWidget::item { background:#192f32; border:1px solid #324f4c;
                 border-radius:13px; padding:16px; margin-bottom:8px; color:#ecf0e4; }
@@ -55,9 +116,9 @@ class HomePage(W.QWidget):
         layout.setContentsMargins(26, 18, 26, 20)
         layout.setSpacing(12)
         top = W.QHBoxLayout()
-        close = TouchPushButton('‹'); close.setFixedWidth(52); close.clicked.connect(back)
+        close = TouchPushButton('â€¹'); close.setFixedWidth(52); close.clicked.connect(back)
         top.addWidget(close)
-        title = W.QLabel('Home'); title.setStyleSheet('font-size:28px;font-weight:bold;')
+        title = W.QLabel('Lights'); title.setStyleSheet('color:#f5f0e5;font-size:34px;font-weight:bold;')
         top.addWidget(title,1)
         self.refresh_button = TouchPushButton('Refresh')
         self.refresh_button.clicked.connect(lambda:self.request('home_status'))
@@ -65,32 +126,21 @@ class HomePage(W.QWidget):
         self.pair_button = TouchPushButton('Connect lights'); self.pair_button.clicked.connect(self.pair)
         top.addWidget(self.pair_button)
         layout.addLayout(top)
-        quick = W.QHBoxLayout(); quick.setSpacing(12)
-        phone = TouchPushButton('Ring iPhone'); phone.clicked.connect(self.ring_phone)
-        self.bedside_button = TouchPushButton('Bedside')
-        self.pc_button = TouchPushButton('PC shortcuts')
-        for tile in (phone,self.bedside_button,self.pc_button):
-            tile.setMinimumHeight(46)
-            tile.setStyleSheet('background:#1c2736;border:1px solid #3a5149;border-radius:14px;text-align:center;font-size:17px;')
-            quick.addWidget(tile)
-        layout.addLayout(quick)
         lights = W.QHBoxLayout()
-        label=W.QLabel('LIGHTS');label.setStyleSheet('color:#acbeb0;font-size:13px;font-weight:bold;letter-spacing:2px;')
-        lights.addWidget(label);lights.addStretch()
+        self.status = W.QLabel('Connecting to your lightsâ€¦')
+        self.status.setWordWrap(True)
+        self.status.setStyleSheet('font-size:15px;color:#a9c1b8;')
+        lights.addWidget(self.status, 1)
         self.bulk_on=TouchPushButton('All on');self.bulk_off=TouchPushButton('All off')
         self.bulk_on.setAccessibleName('All lights on');self.bulk_off.setAccessibleName('All lights off')
         self.bulk_on.clicked.connect(lambda:self.all_lights('home_all_on'))
         self.bulk_off.clicked.connect(lambda:self.all_lights('home_all_off'))
         for tile in (self.bulk_on,self.bulk_off):
-            tile.setStyleSheet('background:#29463b;border:1px solid #52705b;border-radius:13px;text-align:center;font-size:16px;min-width:95px;')
+            tile.setObjectName('homeTile')
+            tile.setMinimumWidth(112)
             lights.addWidget(tile)
         layout.addLayout(lights)
-        self.status = W.QLabel('Connecting to your lights…'); self.status.setWordWrap(True)
-        self.status.setStyleSheet('font-size:14px;color:#a9c1b8;')
-        self.list = TouchListWidget();self.list.setVerticalScrollMode(W.QAbstractItemView.ScrollPerPixel)
-        self.list.setStyleSheet('QListWidget{background:transparent;border:0;padding:0;} '
-                               'QListWidget::item{background:#1c2635;border:1px solid #304941;border-radius:12px;padding:13px;margin-bottom:7px;}'
-                               'QListWidget::item:selected{background:#2b4a3e;border:1px solid #bbcfaa;}')
+        self.list = LightGrid()
         layout.addWidget(self.list,1)
         controls=W.QHBoxLayout();self.actions=[]
         for label,action in [('On','home_on'),('Off','home_off')]:
@@ -107,18 +157,14 @@ class HomePage(W.QWidget):
         set_level.clicked.connect(lambda:self.selected('home_brightness',brightness=self.brightness.value()))
         controls.addWidget(set_level);self.actions.append(set_level)
         layout.addLayout(controls)
-        layout.addWidget(self.status)
-        self.list.currentItemChanged.connect(self.update_controls)
+        self.list.currentItemChanged.connect(self.select_light)
+        self.list.itemActivated.connect(lambda _: self.activate_light())
         self.received.connect(self.finish)
         W.QApplication.instance().aboutToQuit.connect(self.shutdown)
         self.timer = C.QTimer(self)
         self.timer.setInterval(10000)
         self.timer.timeout.connect(lambda: self.request('home_status'))
         self.update_controls()
-
-    def set_shortcuts(self, bedside, pc):
-        self.bedside_button.clicked.connect(bedside)
-        self.pc_button.clicked.connect(pc)
 
     def all_lights(self, action):
         if self.busy:return
@@ -127,7 +173,12 @@ class HomePage(W.QWidget):
         self.request(action)
 
     def ring_phone(self):
-        C.QProcess.startDetached(str(Path.home() / '.local/bin/bmo-find-iphone'), ['--ring'])
+        runtime = self.home / '.local/share/bmo-find-iphone/.venv/bin/python'
+        if not runtime.is_file():
+            W.QMessageBox.information(self, 'Find iPhone', 'Set up the optional Find iPhone integration first. See the BMO guide.')
+            return
+        source = Path(__file__).resolve().parents[1]
+        C.QProcess.startDetached(sys.executable, ['-m', 'bmo.find_iphone', '--ring'], str(source))
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -142,6 +193,16 @@ class HomePage(W.QWidget):
         item = self.list.currentItem()
         if item:
             self.request(action, entity=item.data(C.Qt.UserRole), **fields)
+
+    def select_light(self, item, previous):
+        if item is not None and item.data(C.Qt.UserRole + 1) == 'on':
+            self.brightness.setValue(max(1, item.data(C.Qt.UserRole + 2)))
+        self.update_controls()
+
+    def activate_light(self):
+        item = self.list.currentItem()
+        if item is not None and self.actions[0].isEnabled():
+            self.selected('home_off' if item.data(C.Qt.UserRole + 1) == 'on' else 'home_on')
 
     def request(self, action, **fields):
         if self.busy:
@@ -245,19 +306,24 @@ class HomePage(W.QWidget):
             return
         current = self.list.currentItem()
         selected = current.data(C.Qt.UserRole) if current else None
+        previous_scroll = self.list.verticalScrollBar().value()
         self.list.clear()
         devices = reply.get('devices', [])
         for device in devices:
             percent = round((device.get('brightness') or 0) * 100 / 255)
-            name = device['name']
-            text = f'{name}    ·    {device["state"]}' + (f'    ·    {percent}%' if device['state']=='on' else '')
-            item = W.QListWidgetItem(text, self.list)
+            name={'Talllamp':'Tall lamp','Tinylampp':'Tiny lamp','LIVINGSIDE':'Living side','DOORSIDE':'Door side'}.get(device['name'],device['name'])
+            item = W.QListWidgetItem(name, self.list)
             item.setData(C.Qt.UserRole, device['id'])
+            item.setData(C.Qt.UserRole + 1, device['state'])
+            item.setData(C.Qt.UserRole + 2, percent)
+            item.setData(C.Qt.AccessibleDescriptionRole, f'{device["state"]}, {percent}%')
             if device['id'] == selected:
                 self.list.setCurrentItem(item)
         online=sum(device['state']!='unavailable' for device in devices)
         self.status.setText(reply.get('message') or (f'{online} of {len(devices)} lights connected' if devices else 'No lights found. Tap Connect lights.'))
         if self.list.currentRow()<0 and self.list.count():self.list.setCurrentRow(0)
+        self.list.doItemsLayout()
+        self.list.verticalScrollBar().setValue(previous_scroll)
         self.update_controls()
 
     def update_controls(self):
@@ -267,6 +333,6 @@ class HomePage(W.QWidget):
         self.bulk_off.setEnabled(not self.busy and self.list.count()>0)
         item = self.list.currentItem()
         entity = item.data(C.Qt.UserRole) if item else ''
-        light = bool(entity and item and 'unavailable' not in item.text())
+        light = bool(entity and item and item.data(C.Qt.UserRole + 1) != 'unavailable')
         for i, button in enumerate(self.actions):
             button.setEnabled(not self.busy and light)

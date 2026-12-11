@@ -2,6 +2,7 @@ from .touch import TouchComboBox
 """Ask BMO: text over ChatGPT plan usage, speech handled on the Pi."""
 from pathlib import Path
 from datetime import datetime
+import time
 import json
 import hashlib
 import re
@@ -11,10 +12,12 @@ import wave
 
 from PyQt5 import QtCore as C, QtGui as G, QtWidgets as W
 
-from .companion_client import ChatGPTPlan, CompanionError, atomic_private_json
+from .companion_client import ChatGPTPlan, CompanionError, DeviceCommand, atomic_private_json
 from .companion_format import reply_document, spoken_reply
 from .companion_weather import ATTRIBUTION, forecast, weather_question
-from .companion_actions import action_request, normalize
+from .companion_actions import action_request, command_candidate, normalize
+from .speech_motion import FRAME_SECONDS, speech_levels
+from .voice_audio import VOICE_NODE
 from .touch import TouchPushButton
 
 
@@ -24,6 +27,8 @@ class CompanionPage(W.QWidget):
     failed = C.pyqtSignal(str)
     source = C.pyqtSignal(str, str)
     voice_state = C.pyqtSignal(str, bool)
+    audio_focus = C.pyqtSignal(bool)
+    feedback = C.pyqtSignal(str, str)
     account_changed = C.pyqtSignal(str)
 
     def __init__(self, home, back, face, resolve_action=None, bluetooth=None):
@@ -42,6 +47,13 @@ class CompanionPage(W.QWidget):
         self.after_reply = None
         self.background_talk = False
         self.wake_process = None
+        self.wake_retry_at = 0.0
+        self.follow_up = False
+        self.voice_suspended = False
+        self.follow_up_reply = False
+        self.follow_up_limit = C.QTimer(self)
+        self.follow_up_limit.setSingleShot(True)
+        self.follow_up_limit.timeout.connect(self.expire_follow_up)
         self.wake_buffer = b''
         self.wake_armed = False
         self.last_reply = ''
@@ -55,6 +67,10 @@ class CompanionPage(W.QWidget):
         self.cancelled = threading.Event()
         self.audio = None
         self.audio_task = ''
+        self.reply_levels = ()
+        self.reply_started = None
+        self.widget_pressed_at = None
+        self.tap_recording = False
         self.piper = None
         self.piper_pending = None
         self.record_limit = C.QTimer(self)
@@ -179,6 +195,7 @@ class CompanionPage(W.QWidget):
         self.hands_free.toggled.connect(self.change_hands_free)
         self.stop = TouchPushButton('Stop audio')
         self.stop.clicked.connect(self.stop_audio)
+        self.stop.clicked.connect(self.update_controls)
         self.stop.hide()
         voice_row.addWidget(self.mic)
         voice_row.addWidget(self.response_mode)
@@ -209,16 +226,17 @@ class CompanionPage(W.QWidget):
     def change_hands_free(self):
         self.preferences['hands_free'] = self.hands_free.isChecked()
         atomic_private_json(self.preferences_path, self.preferences)
+        self.wake_retry_at = 0.0
         self.sync_wake()
 
     def sync_wake(self):
-        wanted = (self.hands_free.isChecked() and self.mic_available() and
+        wanted = (not self.voice_suspended and (self.follow_up or self.hands_free.isChecked()) and self.mic_available() and
                   not self.busy and not self.audio and self.piper_pending is None)
         if not wanted and self.wake_process is not None:
             proc, self.wake_process = self.wake_process, None
-            self.dispose_process(proc)
+            self.dispose_process(proc, graceful=True)
             self.wake_armed = False
-        if not wanted or self.wake_process is not None:
+        if not wanted or self.wake_process is not None or time.monotonic() < self.wake_retry_at:
             return
         root = self.voice / 'wake'
         binary = root / '.venv/bin/python'
@@ -231,16 +249,32 @@ class CompanionPage(W.QWidget):
         self.wake_buffer = b''
         proc.setStandardErrorFile(C.QProcess.nullDevice())
         proc.readyReadStandardOutput.connect(lambda: self.wake_output(proc))
-        proc.finished.connect(lambda *_: self.wake_stopped(proc))
-        proc.start(str(binary), [str(Path(__file__).with_name('wake_worker.py')), str(model)])
+        proc.finished.connect(lambda code, _: self.wake_stopped(proc, code))
+        proc.errorOccurred.connect(lambda code: self.wake_stopped(proc)
+                                   if code == C.QProcess.FailedToStart else None)
+        args = [str(Path(__file__).with_name('wake_worker.py')), str(model)]
+        if self.follow_up:
+            args.append('--follow-up')
+        proc.start(str(binary), args)
 
-    def wake_stopped(self, proc):
+    def wake_stopped(self, proc, code=-1):
         if self.wake_process is proc:
             self.wake_process = None
             self.wake_armed = False
-            self.hands_free.setChecked(False)
-            self.status.setText('Hands-free listener stopped. You can still hold to talk.')
+            self.follow_up = False
+            self.follow_up_limit.stop()
+            self.background_talk = False
+            if code:
+                self.wake_retry_at = time.monotonic() + 10
+                self.status.setText('Voice listener paused. Try the talk button again.')
+            self.update_controls()
         proc.deleteLater()
+
+    def expire_follow_up(self):
+        if self.follow_up:
+            self.stop_audio()
+            self.status.setText('Ready.')
+            self.update_controls()
 
     def wake_output(self, proc):
         if proc is not self.wake_process:
@@ -254,12 +288,16 @@ class CompanionPage(W.QWidget):
                 continue
             self.wake_armed = event.get('state') == 'listening'
             if self.wake_armed:
-                self.status.setText('Listening… say your request.')
+                self.status.setText('Your turn… say a follow-up.' if self.follow_up else
+                                    'Listening… say your request.')
                 self.background_talk = True
+            elif event.get('state') == 'expired':
+                self.status.setText('Ready.')
             elif event.get('state') == 'command':
                 self.background_talk = True
                 self.prompt.setText(event['text'])
-                self.send()
+                self.send(from_voice=True)
+                return
             elif event.get('state') == 'ready':
                 self.status.setText('Ready for “Hey BMO”.')
             self.update_controls()
@@ -281,9 +319,6 @@ class CompanionPage(W.QWidget):
         super().hideEvent(event)
 
     def update_controls(self):
-        self.face.speaking = self.audio_task == 'speak'
-        self.face.listening = self.audio_task == 'record' or self.wake_armed
-        self.face.thinking = self.busy and self.job == 'reply'
         ready = not self.busy
         self.send_button.setEnabled(ready)
         self.search.setEnabled(bool(self.model.count()) and ready)
@@ -303,13 +338,20 @@ class CompanionPage(W.QWidget):
         self.accounts.setEnabled(not self.busy)
         available = self.mic_available()
         self.mic.setEnabled((ready and available and not self.audio and self.piper_pending is None)
-                            or self.audio_task == 'record')
-        labels = {'record': 'Release to send', 'transcribe': 'Transcribing…'}
+                            or self.audio_task in ('record', 'speak'))
+        labels = {'record': 'Release to send', 'transcribe': 'Transcribing…', 'speak': 'Interrupt'}
         self.mic.setText(labels.get(self.audio_task, 'Hold to talk' if available else 'Mic unavailable'))
         self.mic.setToolTip('Connect a USB microphone to use push-to-talk.' if not available else '')
-        state = self.audio_task or ('synthesize' if self.piper_pending is not None else
+        self.hands_free.setToolTip('Say “Hey BMO” for the menu, or keep speaking to ask a question.'
+                                   if available else 'Connect a USB microphone to use “Hey BMO”.')
+        state = ('tap' if self.audio_task == 'record' and self.tap_recording else self.audio_task) or (
+                                    'follow-up' if self.follow_up and self.wake_armed else
+                                    'wake' if self.wake_armed else
+                                    'synthesize' if self.piper_pending is not None else
                                     'thinking' if self.busy else '')
         self.voice_state.emit(state, self.mic.isEnabled())
+        self.audio_focus.emit(bool(self.audio or self.piper_pending is not None or self.wake_armed
+                                   or self.follow_up or (self.busy and self.follow_up_reply)))
         if not self.status.text():
             self.status.setText('Connect ChatGPT for conversation or ask for the weather or time.')
         self.sync_wake()
@@ -402,6 +444,9 @@ class CompanionPage(W.QWidget):
 
     def complete(self, job, result):
         self.busy = False
+        if job == 'reply' and isinstance(result, DeviceCommand):
+            self.complete_action((result.action, result.argument))
+            return
         if job == 'sign-in':
             self.stop_audio()
             self.history.clear()
@@ -528,11 +573,13 @@ class CompanionPage(W.QWidget):
         if url.scheme() in ('http', 'https') and url.host():
             G.QDesktopServices.openUrl(url)
 
-    def send(self):
+    def send(self, *, from_voice=False):
         text = self.prompt.text().strip()
         model = self.model.currentData()
         if not text or self.busy:
             return
+        if from_voice:
+            self.feedback.emit(text, 'heard')
         weather = weather_question(text)
         if not weather and self.last_weather and re.fullmatch(
                 r'(?:and |what about |how about )?tomorrow[?.!]*', text, re.IGNORECASE):
@@ -550,20 +597,17 @@ class CompanionPage(W.QWidget):
             self.status.setText('Connect ChatGPT first for conversation and live search.')
             return
         if weather and not (weather[0] or self.preferences.get('weather_city')):
-            self.status.setText('Which city? Try “Weather in Seattle” or set a city in Assistant settings.')
+            self.status.setText('Which city? Try “Weather in Atlanta” or set a city in Assistant settings.')
             return
         self.stop_audio()
+        self.follow_up_reply = from_voice
         self.prompt.clear()
         self.search.setChecked(False)
         self.reply_sources.clear()
         self.append('You: ' + text + '\nBMO: ')
         self.pending = self.history + [{'role': 'user', 'content': text}]
         if action and not search_prefix:
-            reply, self.after_reply = self.resolve_action(*action)
-            self.complete('local', reply)
-            if action[0] in ('light_on', 'light_off', 'light_brightness', 'lights_all_on', 'lights_all_off', 'find_phone'):
-                # Speaker playback is optional; it must never gate a light command.
-                self.finish_action()
+            self.complete_action(action)
             return
         if time_request:
             now = datetime.now().astimezone()
@@ -584,7 +628,16 @@ class CompanionPage(W.QWidget):
             search_city = self.preferences.get('weather_city', '')
         self.run('reply', lambda: self.client.respond(model, self.pending, lambda _: None,
                                                      live=live, auto_search=True, source=self.source.emit,
-                                                     work_help=work_help, search_city=search_city))
+                                                     work_help=work_help, search_city=search_city,
+                                                     device_commands=bool(self.resolve_action and not live
+                                                                          and command_candidate(text))))
+
+    def complete_action(self, action):
+        reply, self.after_reply = self.resolve_action(*action)
+        self.complete('local', reply)
+        if action[0] in ('light_on', 'light_off', 'light_brightness', 'lights_all_on', 'lights_all_off', 'find_phone'):
+            # Speaker playback is optional; it must never gate a light command.
+            self.finish_action()
 
     def change_style_mode(self):
         self.preferences['style_mode'] = self.style_mode.currentData()
@@ -606,7 +659,7 @@ class CompanionPage(W.QWidget):
         if self.profile_key:
             atomic_private_json(self.preferences_path.parent / 'profiles' / (self.profile_key + '.json'),
                                 {'history': self.history, 'preferences': self.preferences})
-        if self.prefers_voice() and not self.busy:
+        if self.prefers_voice() and not self.busy and not self.voice_suspended:
             self.background_talk = True
             self.stop_audio()
             self.speak_reply(text)
@@ -645,6 +698,9 @@ class CompanionPage(W.QWidget):
             mode.addItem(self.style_mode.itemText(index), self.style_mode.itemData(index))
         mode.setCurrentIndex(self.style_mode.currentIndex())
         form.addRow('Conversation', mode)
+        follow_up = W.QCheckBox('Listen briefly after a spoken reply')
+        follow_up.setChecked(self.preferences.get('voice_follow_up', True))
+        form.addRow('Voice follow-up', follow_up)
         if self.open_bluetooth:
             devices = TouchPushButton('Speakers & Bluetooth')
             devices.clicked.connect(self.open_bluetooth)
@@ -671,7 +727,7 @@ class CompanionPage(W.QWidget):
             self.model.setCurrentIndex(models.currentIndex())
             self.style_mode.setCurrentIndex(mode.currentIndex())
             self.preferences.update(weather_city=city.text().strip(), temperature_unit=unit.currentData(),
-                                    model=models.currentData())
+                                    model=models.currentData(), voice_follow_up=follow_up.isChecked())
             atomic_private_json(self.preferences_path, self.preferences)
             self.status.setText('Assistant settings saved.')
 
@@ -725,7 +781,16 @@ class CompanionPage(W.QWidget):
         return self.voice / 'whisper/models/ggml-tiny.en.bin'
 
     def record(self):
-        if not self.mic_available() or self.busy or self.audio:
+        if self.audio_task == 'speak' or self.follow_up:
+            self.stop_audio()
+            self.status.setText('Ready.')
+        if not self.mic_available():
+            self.status.setText('Microphone disconnected.')
+            self.feedback.emit('Mic disconnected', 'puzzled')
+            self.update_controls()
+            return
+        if self.busy or self.audio:
+            self.update_controls()
             return
         wav = str(Path(self.temp.path()) / 'question.wav')
         Path(wav).unlink(missing_ok=True)
@@ -735,12 +800,40 @@ class CompanionPage(W.QWidget):
         self.update_controls()
 
     def record_from_widget(self):
-        if self.mic.isEnabled() and not self.audio:
+        if not self.busy and self.piper_pending is None and (not self.audio or self.audio_task == 'speak'):
             self.background_talk = True
             self.record()
+            if self.audio_task == 'record':
+                self.widget_pressed_at = time.monotonic()
+
+    def release_widget_mic(self):
+        pressed_at, self.widget_pressed_at = self.widget_pressed_at, None
+        if self.audio_task != 'record':
+            return
+        if self.tap_recording or pressed_at is None or time.monotonic() - pressed_at >= .35:
+            self.finish_recording()
+        else:
+            self.open_tap_window()
+
+    def tap_to_talk(self):
+        if self.tap_recording:
+            self.finish_recording()
+        elif not self.audio or self.audio_task == 'speak':
+            self.record_from_widget()
+            self.widget_pressed_at = None
+            if self.audio_task == 'record':
+                self.open_tap_window()
+
+    def open_tap_window(self):
+        self.tap_recording = True
+        self.status.setText('Listening… speak now. Tap the mic again to send sooner.')
+        self.record_limit.start(5500)
+        self.update_controls()
 
     def finish_recording(self):
         self.record_limit.stop()
+        self.tap_recording = False
+        self.widget_pressed_at = None
         if self.audio_task == 'record' and self.audio:
             self.audio.terminate()
 
@@ -754,6 +847,8 @@ class CompanionPage(W.QWidget):
         proc.finished.connect(lambda code, _: self.audio_done(proc, task, code))
         proc.errorOccurred.connect(lambda error: self.audio_done(proc, task, -1)
                                    if error == C.QProcess.FailedToStart else None)
+        if task == 'speak':
+            proc.started.connect(self.reply_playback_started)
         proc.start(str(binary), args)
         self.stop.show()
 
@@ -762,6 +857,9 @@ class CompanionPage(W.QWidget):
         if proc is not self.audio:
             return
         self.audio, self.audio_task = None, ''
+        if task == 'speak':
+            self.reply_started = None
+            self.reply_levels = ()
         self.stop.hide()
         root = Path(self.temp.path())
         if task == 'synthesize' and code == 0:
@@ -769,8 +867,16 @@ class CompanionPage(W.QWidget):
         elif task == 'speak':
             self.status.setText('Finished speaking.' if code == 0 else
                                 'Speaker playback failed. Check Bluetooth audio output or try Replay reply.')
+            self.follow_up = (code == 0 and self.follow_up_reply and self.after_reply is None
+                              and self.preferences.get('voice_follow_up', True)
+                              and self.mic_available())
+            self.follow_up_reply = False
+            if self.follow_up:
+                self.follow_up_limit.start(16000)
             self.finish_action()
         elif task == 'record':
+            self.tap_recording = False
+            self.widget_pressed_at = None
             self.transcribe_recording(root)
         elif task == 'transcribe':
             self.transcribe_limit.stop()
@@ -782,9 +888,10 @@ class CompanionPage(W.QWidget):
             elif not text or not any(char.isalnum() for char in text) or (
                     text.startswith(('[', '(')) and text.endswith((']', ')'))):
                 self.status.setText('I couldn’t make out any words. Hold to talk and speak closer to the mic.')
+                self.feedback.emit('Could you say that again?', 'puzzled')
             else:
                 self.prompt.setText(text)
-                self.send()
+                self.send(from_voice=True)
         elif code:
             self.status.setText('Audio could not finish. You can still use text.')
             self.finish_action()
@@ -825,7 +932,17 @@ class CompanionPage(W.QWidget):
 
     def stop_audio(self):
         self.after_reply = None
+        self.follow_up_reply = False
+        self.follow_up_limit.stop()
+        if self.follow_up:
+            self.follow_up = False
+            self.wake_armed = False
+            if self.wake_process is not None:
+                proc, self.wake_process = self.wake_process, None
+                self.dispose_process(proc, graceful=True)
         self.record_limit.stop()
+        self.tap_recording = False
+        self.widget_pressed_at = None
         self.transcribe_limit.stop()
         if self.piper_pending is not None:
             self.close_piper()
@@ -836,19 +953,22 @@ class CompanionPage(W.QWidget):
         self.stop.hide()
         for name in ('question.wav', 'transcript.txt', 'reply.txt', 'reply.wav'):
             (Path(self.temp.path()) / name).unlink(missing_ok=True)
-        self.face.speaking = False
-        self.face.listening = False
+        self.reply_started = None
+        self.reply_levels = ()
 
     def shutdown_audio(self):
         if self.wake_process is not None:
             proc, self.wake_process = self.wake_process, None
-            self.dispose_process(proc)
+            self.dispose_process(proc, graceful=True)
         self.stop_audio()
         self.close_piper()
 
     @staticmethod
-    def dispose_process(proc):
+    def dispose_process(proc, graceful=False):
         proc.disconnect()
+        if graceful and proc.state() != C.QProcess.NotRunning:
+            proc.terminate()
+            proc.waitForFinished(300)
         if proc.state() != C.QProcess.NotRunning:
             proc.kill()
             proc.waitForFinished(200)
@@ -921,9 +1041,20 @@ class CompanionPage(W.QWidget):
         self.speak_fallback(text)
 
     def play_reply(self, wav):
-        self.status.setText('Speaking…')
-        self.start_audio('speak', 'pw-play', [str(wav)])
+        self.reply_levels = speech_levels(wav)
+        self.reply_started = None
+        self.start_audio('speak', 'pw-play', ['--properties', json.dumps({'node.name': VOICE_NODE}), str(wav)])
         self.update_controls()
+
+    def reply_playback_started(self):
+        self.reply_started = time.monotonic()
+        self.status.setText('Speaking…')
+
+    def mouth_level(self, now):
+        if self.reply_started is None:
+            return 0.0
+        index = int((now - self.reply_started) / FRAME_SECONDS)
+        return self.reply_levels[index] if 0 <= index < len(self.reply_levels) else 0.0
 
     def speak_fallback(self, text):
         system = shutil.which('espeak-ng')

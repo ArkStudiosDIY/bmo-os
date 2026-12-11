@@ -1,6 +1,7 @@
 """ChatGPT plan usage for the locally hosted BMO launcher."""
 import base64
 from datetime import datetime
+from dataclasses import dataclass
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
@@ -13,6 +14,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from .companion_actions import action_request
 
 ISSUER = 'https://auth.openai.com'
 API = 'https://api.openai.com/v1'
@@ -23,6 +25,36 @@ PLAN_SCOPE = 'chatgpt.tokens.use.direct'
 
 class CompanionError(Exception):
     pass
+
+
+@dataclass(frozen=True)
+class DeviceCommand:
+    action: str
+    argument: str
+
+
+COMMAND_TOOL = {
+    'type': 'function',
+    'name': 'bmo_command',
+    'description': (
+        'Turn an explicit, present-tense request from the latest user message into one existing BMO command. '
+        'BMO commands include: open Spotify; open Spotify on my PC; show playlists; play liked songs; '
+        'play playlist called NAME; pause music; resume music; next song; previous song; set Spotify volume to NUMBER; '
+        'play GAME TITLE; open games; open the menu; open home dashboard; open lights; open camera; open the Pi desktop; '
+        'open PC controls; open Chrome, Discord, ChatGPT, or Codex on my PC; turn on LAMP; '
+        'turn off LAMP; turn on all lights; turn off all lights; dim LAMP to NUMBER percent; '
+        'find my iPhone; open bedside; go to sleep. Do not invent action targets or change the destination.'
+        ' Also supported: pause and save; resume game; continue GAME TITLE; volume up; volume down; '
+        'set volume to NUMBER; mute; unmute; game night; good night.'
+    ),
+    'parameters': {
+        'type': 'object',
+        'properties': {'command': {'type': 'string'}},
+        'required': ['command'],
+        'additionalProperties': False,
+    },
+    'strict': True,
+}
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -242,9 +274,14 @@ class ChatGPTPlan:
                 if model.get('visibility') == 'list' and model.get('display_name') and model.get('slug')]
 
     def respond(self, model, history, emit, *, live=False, auto_search=False, source=None,
-                work_help=False, search_city=''):
+                work_help=False, search_city='', device_commands=False):
         behavior = ('Help plan, draft, and review work. Say what you can verify. '
-                    if work_help else 'You are BMO, a cheerful handheld companion. ')
+                    if work_help else
+                    'You are BMO, a curious, warm little arcade companion who takes everyday play seriously. '
+                    'Speak in short, natural phrases that sound good aloud. Match the person’s energy, '
+                    'use gentle dry humor when it fits, and notice what they just said before moving on. '
+                    'Celebrate small wins without overdoing it. Be calm and direct during troubleshooting. '
+                    'Skip catchphrases, stage directions, and filler. Ask at most one follow-up when useful. ')
         now = datetime.now().astimezone()
         instructions = (
             behavior + f'The device local date and time is {now:%A, %Y-%m-%d %H:%M %Z}. '
@@ -264,17 +301,26 @@ class ChatGPTPlan:
             instructions += ' The user chose this default location for local searches: ' + json.dumps(search_city)
         body = dict(model=model, input=history, store=False, stream=True,
                     instructions=instructions)
-        if live or auto_search:
+        if device_commands and not live:
+            body['instructions'] += (
+                ' Call bmo_command when the latest user message makes one explicit supported request. '
+                'Opening a screen, starting a game, and controlling playback are actions, even when phrased politely. '
+                'For questions about how to do something, quoted commands, negations, hypothetical requests, '
+                'or requests with multiple actions, respond in text or ask what the user wants. '
+                'Never treat an earlier message as permission to act. Do not claim the action succeeded.'
+            )
+            body['tools'] = [COMMAND_TOOL]
+            body['parallel_tool_calls'] = False
+        elif live or auto_search:
             body['tools'] = [{'type': 'web_search'}]
         if live:
             body['tool_choice'] = {'type': 'web_search'}
         with request(API + '/responses', token=self.access(), body=body) as stream:
-            if not live and not source:
-                return read_response(stream, emit)
-            return read_response(stream, emit, source=source, require_search=live)
+            return read_response(stream, emit, source=source, require_search=live,
+                                 device_commands=device_commands and not live)
 
 
-def read_response(stream, emit, *, source=None, require_search=False):
+def read_response(stream, emit, *, source=None, require_search=False, device_commands=False):
     output = []
     searched = False
     citations = {}
@@ -305,7 +351,21 @@ def read_response(stream, emit, *, source=None, require_search=False):
         elif kind == 'response.output_text.annotation.added':
             add_citation(event.get('annotation', {}))
         elif kind == 'response.completed':
-            for item in event.get('response', {}).get('output', []):
+            items = event.get('response', {}).get('output', [])
+            calls = [item for item in items if item.get('type') == 'function_call']
+            if calls and device_commands:
+                if len(calls) != 1 or calls[0].get('name') != COMMAND_TOOL['name']:
+                    raise CompanionError('I can handle one BMO action at a time. Which one should I do first?')
+                try:
+                    arguments = json.loads(calls[0]['arguments'])
+                    command = arguments['command']
+                    action = action_request(command) if isinstance(command, str) and len(command) <= 240 else None
+                except (ValueError, TypeError, KeyError):
+                    action = None
+                if action is None:
+                    raise CompanionError('That action is not available on BMO.')
+                return DeviceCommand(*action)
+            for item in items:
                 if item.get('type') == 'web_search_call' and item.get('status') == 'completed':
                     searched = True
                 for content in item.get('content', []):

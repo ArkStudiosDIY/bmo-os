@@ -2,7 +2,7 @@ import ast
 from pathlib import Path
 import re
 import sys
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 import unittest
 from unittest.mock import Mock
 
@@ -33,10 +33,11 @@ class LightRoutingTests(unittest.TestCase):
         source = Path(__file__).resolve().parents[1] / 'bmo/companion.py'
         tree = ast.parse(source.read_text(encoding='utf-8'))
         page = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'CompanionPage')
-        send = next(node for node in page.body if isinstance(node, ast.FunctionDef) and node.name == 'send')
+        methods = [node for node in page.body if isinstance(node, ast.FunctionDef)
+                   and node.name in ('send', 'complete_action')]
         scope = {'re': re, 'weather_question': lambda text: None,
                  'action_request': action_request, 'normalize': normalize}
-        exec(compile(ast.Module(body=[send], type_ignores=[]), str(source), 'exec'), scope)
+        exec(compile(ast.Module(body=methods, type_ignores=[]), str(source), 'exec'), scope)
         page = SimpleNamespace(
             prompt=Mock(), model=Mock(), busy=False, last_weather=None, last_reply='',
             resolve_action=Mock(return_value=('Checking your light.', None)), search=Mock(),
@@ -44,18 +45,18 @@ class LightRoutingTests(unittest.TestCase):
             run=Mock(), preferences={}, status=Mock(), finish_action=Mock())
         page.prompt.text.return_value = 'ABMO, turn on the tiny lamp.'
         page.search.isChecked.return_value = True
+        page.complete_action = MethodType(scope['complete_action'], page)
         scope['send'](page)
         page.resolve_action.assert_called_once_with('light_on', 'tiny lamp')
         page.complete.assert_called_once_with('local', 'Checking your light.')
         page.run.assert_not_called()
 
     def test_light_action_runs_even_when_spoken_acknowledgment_never_finishes(self):
-        from types import MethodType
         source = Path(__file__).resolve().parents[1] / 'bmo/companion.py'
         tree = ast.parse(source.read_text(encoding='utf-8'))
         cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'CompanionPage')
         methods = [n for n in cls.body if isinstance(n, ast.FunctionDef)
-                   and n.name in ('send', 'complete', 'finish_action')]
+                   and n.name in ('send', 'complete', 'complete_action', 'finish_action')]
         scope = {'re': re, 'weather_question': lambda text: None,
                  'action_request': action_request, 'normalize': normalize,
                  'C': SimpleNamespace(QTimer=SimpleNamespace(singleShot=lambda delay, call: call()))}
@@ -67,6 +68,7 @@ class LightRoutingTests(unittest.TestCase):
             preferences={}, status=Mock(), profile_key='', prefers_voice=lambda: True,
             isVisible=lambda: True, background_talk=False, speak_reply=Mock(), update_controls=Mock())
         page.complete = MethodType(scope['complete'], page)
+        page.complete_action = MethodType(scope['complete_action'], page)
         page.finish_action = MethodType(scope['finish_action'], page)
         page.prompt.text.return_value = 'BMO, turn on Tiny Lamp.'
         page.search.isChecked.return_value = False

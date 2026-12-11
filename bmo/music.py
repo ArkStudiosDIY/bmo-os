@@ -12,10 +12,12 @@ from .spotify_library import PlaylistLibrary
 from .icons import icon
 from .companion_actions import normalize
 from .spotify_account import SpotifyAccount, REDIRECT
+from .navigation import scroll_panel
 
 class SpotifyClient(C.QObject):
     message=C.pyqtSignal(dict)
     connected=C.pyqtSignal(bool)
+    playback_requested=C.pyqtSignal()
     def __init__(self,parent=None):
         super().__init__(parent)
         self.commands=queue.Queue(maxsize=64)
@@ -24,7 +26,9 @@ class SpotifyClient(C.QObject):
         if self.running:return
         self.running=True
         threading.Thread(target=self.worker,daemon=True).start()
-    def send(self,command,**fields):
+    def send(self,command,*,voice_focus=False,**fields):
+        if not voice_focus and command in ('play', 'pause', 'skip_next', 'skip_prev', 'seek'):
+            self.playback_requested.emit()
         try:self.commands.put_nowait({'type':'command','command':command,**fields})
         except queue.Full:pass
     def worker(self):
@@ -97,25 +101,27 @@ class MusicPage(W.QWidget):
         self.logged_in = False
         self.live = False
         self.playing=False
+        self.paused_for_voice = False
+        self.client = SpotifyClient(self)
+        self.client.playback_requested.connect(self.cancel_voice_resume)
         self.duration=1
         self.position=0
         self.anchor=time.monotonic()
         self.art_url=''
         self.ambient=G.QPixmap()
-        self.client=SpotifyClient(self)
         self.client.message.connect(self.receive)
         self.client.connected.connect(self.connection)
         self.network=N.QNetworkAccessManager(self)
         self.setStyleSheet('QWidget{background:transparent;color:#f6f5e9;} QPushButton{border:0;border-radius:27px;background:#233935;text-align:center;font-size:23px;padding:0;} QPushButton:pressed{background:#487b66;} QPushButton:focus{border:2px solid #c8dfb7;} QLabel#artist{color:#b1c3b6;font-size:20px;} QLabel#track{font-size:32px;font-weight:bold;} QSlider::groove:horizontal{height:5px;background:#526657;border-radius:2px;} QSlider::sub-page:horizontal{background:#9fddb7;border-radius:2px;} QSlider::handle:horizontal{background:#f0edcf;width:16px;margin:-6px 0;border-radius:8px;}')
         layout=W.QVBoxLayout(self);layout.setContentsMargins(32,22,32,28);layout.setSpacing(16)
         top=W.QHBoxLayout();top.addWidget(control('‹',lambda:launcher.goto(0),54))
-        title=W.QLabel('Music');title.setStyleSheet('font-size:23px;font-weight:bold;color:#e7ecd2;');top.addWidget(title);top.addStretch(1)
+        title=W.QLabel('Spotify');title.setStyleSheet('font-size:32px;font-weight:bold;color:#f1eee0;');top.addWidget(title);top.addStretch(1)
         playlists = TouchPushButton('Playlists')
         playlists.setFixedSize(120,44)
         playlists.setStyleSheet('font-size:15px;border:1px solid #54695e;border-radius:22px;background:#202b3a;')
         playlists.clicked.connect(self.show_playlists)
         top.addWidget(playlists)
-        speakers=TouchPushButton('Speakers')
+        speakers=TouchPushButton('Audio')
         speakers.setFixedSize(120,44)
         speakers.setStyleSheet('font-size:15px;border:1px solid #54695e;border-radius:22px;background:#202b3a;')
         speakers.clicked.connect(launcher.show_bluetooth)
@@ -123,7 +129,7 @@ class MusicPage(W.QWidget):
         files=TouchPushButton('Local files');files.setFixedSize(126,44);files.setStyleSheet('font-size:15px;border:1px solid #54695e;border-radius:22px;background:#202b3a;');files.clicked.connect(lambda:launcher.browse('media'));top.addWidget(files)
         layout.addLayout(top)
         body=W.QHBoxLayout();body.setSpacing(30)
-        self.cover=AlbumCover('♫');self.cover.setAlignment(C.Qt.AlignCenter);self.cover.setFixedSize(288,288)
+        self.cover=AlbumCover('♫');self.cover.setAlignment(C.Qt.AlignCenter);self.cover.setFixedSize(306,306)
         self.cover.setStyleSheet('background:#202a3a;border-radius:22px;color:#1ed760;font-size:120px;')
         body.addWidget(self.cover)
         right=W.QVBoxLayout();right.setSpacing(14)
@@ -135,10 +141,24 @@ class MusicPage(W.QWidget):
         right.addWidget(self.seek)
         stamps=W.QHBoxLayout();self.elapsed=W.QLabel('0:00');self.total=W.QLabel('0:00');stamps.addWidget(self.elapsed);stamps.addStretch(1);stamps.addWidget(self.total);right.addLayout(stamps)
         buttons=W.QHBoxLayout();buttons.setSpacing(18)
-        buttons.addStretch(1);buttons.addWidget(control('◀◀',lambda:self.client.send('skip_prev')))
-        self.play=control('▶',self.toggle,78);self.play.setStyleSheet('background:#1ed760;color:#10271a;border:0;border-radius:39px;font-size:30px;min-width:78px;max-width:78px;min-height:78px;max-height:78px;padding:0;');buttons.addWidget(self.play)
-        buttons.addWidget(control('▶▶',lambda:self.client.send('skip_next')));buttons.addStretch(1);right.addLayout(buttons);right.addStretch(1)
-        body.addLayout(right,1);layout.addLayout(body,1)
+        buttons.addStretch(1)
+        previous = control('', lambda:self.client.send('skip_prev'))
+        previous.setAccessibleName('Previous track')
+        previous.setIcon(icon('previous'));previous.setIconSize(C.QSize(29,29))
+        buttons.addWidget(previous)
+        self.play=control('',self.toggle,78)
+        self.play.setIcon(icon('play', '#162b25'));self.play.setIconSize(C.QSize(34,34))
+        self.play.setAccessibleName('Play or pause Spotify')
+        self.play.setStyleSheet('QPushButton{background:#bce4ab;color:#162b25;border:2px solid #bce4ab;'
+                                'border-radius:39px;font-size:30px;padding:0;}'
+                                'QPushButton:focus{border:4px solid #fff1ba;background:#d4efc6;}'
+                                'QPushButton:disabled{background:#526b60;color:#c5d1c6;}')
+        buttons.addWidget(self.play)
+        following = control('', lambda:self.client.send('skip_next'))
+        following.setAccessibleName('Next track')
+        following.setIcon(icon('next'));following.setIconSize(C.QSize(29,29))
+        buttons.addWidget(following);buttons.addStretch(1);right.addLayout(buttons);right.addStretch(1)
+        body.addLayout(right,1);layout.addWidget(scroll_panel(body),1)
         bottom=W.QHBoxLayout();self.state=W.QLabel('●  BMO');self.state.setStyleSheet('font-size:15px;color:#73b292;');bottom.addWidget(self.state);bottom.addStretch(1)
         bottom.addWidget(W.QLabel('−'));self.volume=ClickSlider(C.Qt.Horizontal);self.volume.setFixedWidth(170);self.volume.setRange(0,100);self.volume.setValue(70);self.volume.sliderReleased.connect(lambda:self.client.send('set_volume',volume=self.volume.value()));bottom.addWidget(self.volume);bottom.addWidget(W.QLabel('+'));layout.addLayout(bottom)
         self.timer=C.QTimer(self);self.timer.timeout.connect(self.tick);self.timer.start(500)
@@ -156,10 +176,12 @@ class MusicPage(W.QWidget):
         dialog = W.QDialog(self)
         dialog.setWindowFlags(C.Qt.Dialog | C.Qt.FramelessWindowHint)
         dialog.setWindowTitle('Your playlists')
-        dialog.setMinimumSize(840, 440)
+        dialog.setMinimumSize(800, 420)
+        dialog.resize(930, 518)
         dialog.setStyleSheet('QDialog{background:#10131d;border:1px solid #45615a;border-radius:18px;} '
                              'QPushButton{background:#202b3a;color:#e8eee4;border:1px solid #476158;'
                              'border-radius:18px;font-size:15px;padding:8px 16px;min-height:24px;} '
+                             'QPushButton:focus{border:2px solid #d3e6bd;} '
                              'QPushButton:pressed{background:#406c59;} QPushButton:disabled{color:#70877c;} '
                              'QScrollBar:vertical{background:#142925;width:12px;margin:0;} '
                              'QScrollBar::handle:vertical{background:#6a9b89;border-radius:6px;min-height:32px;} '
@@ -183,7 +205,7 @@ class MusicPage(W.QWidget):
         add = TouchPushButton('Add playlist')
         header.addWidget(add)
         layout.addLayout(header)
-        note = W.QLabel('Pick your soundtrack. Swipe to explore your library.')
+        note = W.QLabel()
         note.setWordWrap(True)
         note.setStyleSheet('color:#a8beb4;font-size:15px;')
         layout.addWidget(note)
@@ -195,7 +217,6 @@ class MusicPage(W.QWidget):
         listing.setGridSize(C.QSize(252, 116))
         listing.setIconSize(C.QSize(36, 36))
         listing.setVerticalScrollMode(W.QAbstractItemView.ScrollPerPixel)
-        W.QScroller.grabGesture(listing.viewport(), W.QScroller.TouchGesture)
         layout.addWidget(listing, 1)
         def fill():
             listing.clear()
@@ -232,6 +253,9 @@ class MusicPage(W.QWidget):
         listing.itemActivated.connect(lambda _: dialog.accept() if self.logged_in else None)
         layout.addLayout(footer)
         fill()
+        listing.setCurrentRow(0)
+        listing.setFocus()
+        note.setVisible(not self.logged_in)
         if not self.logged_in:
             note.setText('Choose BMO in Spotify to connect playback. You can add playlist shortcuts now.')
         if dialog.exec_() == W.QDialog.Accepted and listing.currentItem():
@@ -360,7 +384,24 @@ class MusicPage(W.QWidget):
             p.setOpacity(.24);p.drawPixmap(self.rect(),self.ambient);p.setOpacity(1)
         shade=G.QLinearGradient(0,0,self.width(),self.height());shade.setColorAt(0,G.QColor(13,28,25,30));shade.setColorAt(1,G.QColor(8,22,20,225));p.fillRect(self.rect(),shade)
     def start(self):self.client.start();self.client.send('get_auth_state');self.client.send('get_state')
+    def cancel_voice_resume(self):
+        self.paused_for_voice = False
+
+    def voice_focus(self, active):
+        if active:
+            if self.live and self.logged_in and self.playing:
+                self.paused_for_voice = True
+                self.client.send('pause', voice_focus=True)
+        elif self.paused_for_voice:
+            self.paused_for_voice = False
+            if self.live and self.logged_in:
+                self.client.send('play', voice_focus=True)
+
     def connection(self,ok):
+        if not ok:
+            self.cancel_voice_resume()
+            self.playing = False
+            self.set_available(False)
         self.state.setText('●  BMO · Spotify Connect' if ok else '○  Spotify offline')
     def toggle(self):self.client.send('pause' if self.playing else 'play')
     def seek_to(self):self.client.send('seek',position_ms=int(self.seek.value()/1000*self.duration))
@@ -368,6 +409,8 @@ class MusicPage(W.QWidget):
         kind=event.get('type')
         if kind=='auth_state':
             self.logged_in = bool(event.get('logged_in'))
+            if not self.logged_in:
+                self.cancel_voice_resume()
             self.set_available(True)
             if event.get('logged_in'):self.client.send('get_state')
             else:self.state.setText('○  Choose BMO in Spotify')
@@ -376,9 +419,13 @@ class MusicPage(W.QWidget):
             self.set_item(event.get('item',{}))
             self.position=event.get('position',{}).get('position_ms',0);self.anchor=time.monotonic()
             if not self.volume.isSliderDown():self.volume.setValue(event.get('volume',70))
-        elif kind=='track_changed':self.set_item(event.get('item',{}));self.position=0;self.anchor=time.monotonic()
+        elif kind=='track_changed':
+            self.cancel_voice_resume()
+            self.set_item(event.get('item',{}));self.position=0;self.anchor=time.monotonic()
         elif kind=='playback_changed':
             self.position=self.current_position();self.anchor=time.monotonic();self.playing=event.get('status')=='playing'
+            if self.playing or event.get('status') == 'stopped':
+                self.cancel_voice_resume()
         elif kind=='position_sync':self.position=event.get('position',{}).get('position_ms',0);self.anchor=time.monotonic()
         elif kind=='volume_changed' and not self.volume.isSliderDown():self.volume.setValue(event.get('volume',70))
         elif kind == 'error':
@@ -392,7 +439,7 @@ class MusicPage(W.QWidget):
                     self.library.add(name, uri)
                 except ValueError:
                     pass
-        self.play.setText('Ⅱ' if self.playing else '▶');self.tick()
+        self.play.setIcon(icon('pause' if self.playing else 'play', '#162b25'));self.tick()
     def set_item(self,item):
         decorations=item.get('decorations',{})
         title=decorations.get('identity',{}).get('name')

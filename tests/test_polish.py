@@ -35,7 +35,7 @@ class LayoutTests(unittest.TestCase):
             self.assertEqual([b.text() for b in window.home_buttons],['Games','Music','Ask BMO','Home','Desktop','Settings'])
             home=window.home_controls
             home.request=Mock()
-            home.finish({'ok':True,'devices':[{'id':'one','name':'Test lamp','state':'on','brightness':30}]})
+            home.finish({'ok':True,'devices':[{'id':'one','name':'Tinylampp','state':'on','brightness':30}]})
             self.assertEqual(home.list.currentRow(),0)
             home.bulk_on.click();home.request.assert_called_with('home_all_on')
             home.bulk_off.click();home.request.assert_called_with('home_all_off')

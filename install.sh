@@ -50,19 +50,20 @@ mkdir -p "$HOME/.config/bmo"
 exec > >(tee -a "$HOME/.config/bmo/install.log") 2>&1
 trap 'finish_ownership; echo "Installation stopped at line $LINENO. Read ~/.config/bmo/install.log and rerun after fixing the error."' ERR
 export DEBIAN_FRONTEND=noninteractive
-echo 'Installing BMO OS 3.0.0. Internet access is required.'
+echo 'Installing BMO OS 2.0.0. Internet access is required.'
 echo 'The installer selects X11 so the floating touch Home button works across apps.'
 sudo -v
 sudo apt-get update
 sudo apt-get install -y python3-pyqt5 python3-pygame python3-websockets retroarch retroarch-assets libretro-core-info \
-    libretro-nestopia libretro-gambatte libretro-mgba mpv xdotool x11-xserver-utils
+    libretro-nestopia libretro-gambatte libretro-mgba mpv xdotool x11-xserver-utils \
+    pipewire-bin wireplumber bluez
 # Current Trixie desktop splits the X11 session into rpd-x-core.
 if apt-cache show rpd-x-core >/dev/null 2>&1; then sudo apt-get install -y rpd-x-core; fi
 if [[ ! -f /usr/share/xsessions/rpd-x.desktop && ! -f /usr/share/xsessions/LXDE-pi-x.desktop ]]; then
     echo 'X11 desktop session is missing. Install the Raspberry Pi OS Desktop X11 session, then rerun.' >&2
     exit 1
 fi
-optional=(libretro-snes9x libretro-genesisplusgx libretro-beetle-psx)
+optional=(rpicam-apps espeak-ng libretro-snes9x libretro-genesisplusgx libretro-beetle-psx)
 missing=()
 for pkg in "${optional[@]}"; do
     candidate=$(apt-cache policy "$pkg" | awk '/Candidate:/ {print $2}')

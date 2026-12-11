@@ -6,6 +6,7 @@ import math
 from PyQt5 import QtCore as C, QtWidgets as W
 from .touch import TouchPushButton
 from .companion_client import atomic_private_json
+from .navigation import scroll_panel
 
 
 class BedsidePage(W.QWidget):
@@ -29,19 +30,21 @@ class BedsidePage(W.QWidget):
         close = TouchPushButton('‹')
         close.clicked.connect(back)
         top.addWidget(close)
-        top.addStretch()
-        top.addWidget(W.QLabel('Bedside'))
+        title = W.QLabel('Bedside')
+        title.setStyleSheet('color:#f2eee1;font-size:30px;font-weight:bold;')
+        top.addWidget(title, 1)
         layout.addLayout(top)
+        body = W.QVBoxLayout()
         face.sleepy = True
         face.setFixedSize(220, 130)
-        layout.addWidget(face, 0, C.Qt.AlignHCenter)
+        body.addWidget(face, 0, C.Qt.AlignHCenter)
         self.clock = W.QLabel()
         self.clock.setAlignment(C.Qt.AlignCenter)
         self.clock.setStyleSheet('background:transparent;font-size:100px;font-weight:600;color:#a7c2b8;')
-        layout.addWidget(self.clock, 1)
+        body.addWidget(self.clock, 1)
         self.date = W.QLabel()
         self.date.setAlignment(C.Qt.AlignCenter)
-        layout.addWidget(self.date)
+        body.addWidget(self.date)
         alarm = W.QHBoxLayout()
         self.enabled = W.QCheckBox('Daily alarm')
         self.enabled.setChecked(bool(preferences.get('enabled')))
@@ -64,14 +67,15 @@ class BedsidePage(W.QWidget):
         cancel = TouchPushButton('Cancel timer')
         cancel.clicked.connect(self.cancel_timer)
         alarm.addWidget(cancel)
-        layout.addLayout(alarm)
+        body.addLayout(alarm)
         self.timer_text = W.QLabel('Alarms and timers need BMO powered on.')
         self.timer_text.setAlignment(C.Qt.AlignCenter)
-        layout.addWidget(self.timer_text)
+        body.addWidget(self.timer_text)
         self.dismiss = TouchPushButton('Dismiss alarm')
         self.dismiss.clicked.connect(self.dismiss_alarm)
         self.dismiss.hide()
-        layout.addWidget(self.dismiss)
+        body.addWidget(self.dismiss)
+        layout.addWidget(scroll_panel(body), 1)
         self.ticker = C.QTimer(self)
         self.ticker.timeout.connect(self.tick)
         self.ticker.start(1000)

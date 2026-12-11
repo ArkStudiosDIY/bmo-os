@@ -140,6 +140,8 @@ async def main():
                         entity = request.get('entity')
                         if entity not in devices:
                             target = re.sub('[^a-z0-9]', '', str(request.get('name', '')).lower())
+                            aliases = {'tinylamp': 'tinylampp', 'livingroomlamp': 'talllamp'}
+                            target = aliases.get(target, target)
                             matches = [key for key, (item, _) in devices.items()
                                        if re.sub('[^a-z0-9]', '', item.get(CONF_NAME, '').lower()) == target]
                             if len(matches) != 1:

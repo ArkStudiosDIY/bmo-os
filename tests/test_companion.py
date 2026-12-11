@@ -8,9 +8,9 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from bmo.companion_client import ChatGPTPlan, CompanionError, PLAN_SCOPE, read_response
+from bmo.companion_client import ChatGPTPlan, CompanionError, DeviceCommand, PLAN_SCOPE, read_response
 from bmo.companion_weather import forecast, weather_question
-from bmo.companion_actions import action_request, matching_games
+from bmo.companion_actions import action_request, command_candidate, matching_games
 from bmo.companion_format import reply_document, spoken_reply
 from bmo.spotify_library import PlaylistLibrary, playlist_uri
 from bmo.spotify_account import SpotifyAccount
@@ -82,6 +82,19 @@ class CompanionTests(unittest.TestCase):
         self.assertNotIn('weekend', speech)
 
     def test_local_actions_require_a_direct_command_and_resolve_installed_titles(self):
+        self.assertEqual(action_request('Can you pull up Spotify for me?'), ('spotify', ''))
+        self.assertEqual(action_request('Switch to Spotify on my PC.'), ('pc_app', 'spotify'))
+        self.assertTrue(command_candidate('Could you put something from my liked songs on?'))
+        self.assertFalse(command_candidate('How do I launch Spotify?'))
+        self.assertFalse(command_candidate('Do not launch Spotify.'))
+        self.assertEqual(action_request('Can we play Kirby?'), ('game', 'kirby'))
+        self.assertEqual(action_request('Hey BMO, lets play Kirby.'), ('game', 'kirby'))
+        self.assertEqual(action_request('Could we play Kirby Nightmare in Dream Land?'),
+                         ('game', 'kirby nightmare in dream land'))
+        self.assertEqual(action_request('Hey BMO!'), ('menu', ''))
+        self.assertEqual(action_request('Hey BMO, show me the menu.'), ('menu', ''))
+        self.assertEqual(action_request('show me at the menu'), ('menu', ''))
+        self.assertIsNone(action_request('Hey BMO, why did the menu close?'))
         self.assertEqual(action_request("Hey BMO, let's open Spotify."), ('spotify', ''))
         self.assertIsNone(action_request('How do I open Spotify?'))
         self.assertIsNone(action_request('Do not launch Kirby.'))
@@ -91,6 +104,20 @@ class CompanionTests(unittest.TestCase):
         self.assertEqual(len(matching_games('kirby', entries)), 2)
         self.assertEqual(matching_games('pokemon platinum', entries), [entries[2]])
         self.assertEqual(matching_games('crash bandicoot', entries), [entries[3]])
+
+    def test_completed_model_command_must_be_one_supported_device_action(self):
+        def response(*commands):
+            return sse(dict(type='response.completed', response={'output': [
+                {'type': 'function_call', 'name': 'bmo_command',
+                 'arguments': json.dumps({'command': command})} for command in commands]}))
+
+        self.assertEqual(read_response(response('open Spotify'), lambda _: None, device_commands=True),
+                         DeviceCommand('spotify', ''))
+        for commands in (('delete my files',), ('open Spotify', 'open the menu')):
+            with self.assertRaises(CompanionError):
+                read_response(response(*commands), lambda _: None, device_commands=True)
+        with self.assertRaises(CompanionError):
+            read_response(response('open Spotify'), lambda _: None)
 
     def test_live_search_requires_completed_tool_and_keeps_sources(self):
         chunk = dict(type='response.output_text.delta', delta='Current answer.')
@@ -110,16 +137,16 @@ class CompanionTests(unittest.TestCase):
         self.assertEqual(citations, [('Example', 'https://example.com/')])
 
     def test_weather_uses_explicit_city_and_tomorrow_forecast(self):
-        self.assertEqual(weather_question('What’s the weather in Seattle tomorrow?'), ('Seattle', 'tomorrow'))
+        self.assertEqual(weather_question('What’s the weather in Atlanta tomorrow?'), ('Atlanta', 'tomorrow'))
         self.assertEqual(weather_question('What is the weather?'), (None, 'today'))
         self.assertEqual(weather_question('What is the weather tomorrow near me?'), (None, 'tomorrow'))
         self.assertIsNone(weather_question('Explain how weather works.'))
-        place = dict(results=[dict(name='Seattle', admin1='Washington', latitude=47.6, longitude=-122.3)])
+        place = dict(results=[dict(name='Atlanta', admin1='Georgia', latitude=33.7, longitude=-84.4)])
         data = dict(daily=dict(temperature_2m_max=[70, 55], temperature_2m_min=[50, 40],
                                weather_code=[0, 61], precipitation_probability_max=[0, 75]))
         with patch('bmo.companion_weather.json_request', side_effect=[place, data]) as request:
-            result = forecast('Seattle', 'tomorrow', 'fahrenheit')
-        self.assertIn('Tomorrow in Seattle, Washington', result)
+            result = forecast('Atlanta', 'tomorrow', 'fahrenheit')
+        self.assertIn('Tomorrow in Atlanta, Georgia', result)
         self.assertIn('high of 55', result)
         self.assertIn('75 percent', result)
         self.assertIn('temperature_unit=fahrenheit', request.call_args.args[0])

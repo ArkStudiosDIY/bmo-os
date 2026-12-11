@@ -7,6 +7,7 @@ from PyQt5 import QtCore as C, QtWidgets as W
 from .touch import TouchPushButton
 
 from .icons import icon
+from .navigation import scroll_panel
 
 PORT = 8766
 REQUEST_LIMIT = 4096
@@ -77,7 +78,7 @@ class PCControls(W.QWidget):
             tile.clicked.connect(lambda checked=False, target=action: self.send(target))
             grid.addWidget(tile, i // 4, i % 4)
             self.tiles.append(tile)
-        layout.addLayout(grid, 1)
+        layout.addWidget(scroll_panel(grid), 1)
         media = W.QHBoxLayout()
         for action, label in [('media_previous', 'Previous'), ('media_play', 'Play / pause'),
                               ('media_next', 'Next'), ('volume_down', 'Volume −'),

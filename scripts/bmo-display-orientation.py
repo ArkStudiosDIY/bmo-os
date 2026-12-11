@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Keep the enclosure display and hot-plugged direct touch input inverted."""
+"""Keep the enclosure display and hot-plugged direct touch input upright."""
 import os
 import re
 import subprocess
@@ -7,7 +7,7 @@ import time
 
 os.environ.setdefault('DISPLAY', ':0')
 os.environ.setdefault('XAUTHORITY', os.path.expanduser('~/.Xauthority'))
-MATRIX = ['-1', '0', '1', '0', '-1', '1', '0', '0', '1']
+MATRIX = ['1', '0', '0', '0', '1', '0', '0', '0', '1']
 
 
 def run(*args):
@@ -21,11 +21,11 @@ def apply():
     if not connected:
         return
     display = next((line for line in connected if ' primary ' in line), connected[0])
-    if ' inverted ' not in display.split('(', 1)[0]:
-        run('xrandr', '--output', display.split()[0], '--rotate', 'inverted')
+    if re.search(r'\b(?:inverted|left|right)\b', display.split('(', 1)[0]):
+        run('xrandr', '--output', display.split()[0], '--rotate', 'normal')
     for device in re.findall(r'id=(\d+)', run('xinput', '--list', '--short')):
         details = run('xinput', '--list', '--long', device)
-        if 'Touch mode: direct' not in details:
+        if 'ILITEK' not in details or 'Touch mode: direct' not in details:
             continue
         props = run('xinput', '--list-props', device)
         match = re.search(r'Coordinate Transformation Matrix \(\d+\):\s*([^\n]+)', props)

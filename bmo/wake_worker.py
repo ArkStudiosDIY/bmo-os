@@ -9,6 +9,9 @@ import time
 from vosk import KaldiRecognizer, Model, SetLogLevel
 
 
+GREETING_DELAY = 3.0
+
+
 def emit(**fields):
     print(json.dumps(fields), flush=True)
 
@@ -19,12 +22,15 @@ def main():
     model = Model(sys.argv[1])
     def wake():
         return KaldiRecognizer(model, 16000, json.dumps(['hey bmo', 'hey be mo', 'hey be more', 'hey bemo', '[unk]']))
-    recognizer = wake()
-    armed = False
-    deadline = 0
+    follow_up = '--follow-up' in sys.argv[2:]
+    recognizer = KaldiRecognizer(model, 16000) if follow_up else wake()
+    armed = follow_up
+    deadline = time.monotonic() + 12 if follow_up else 0
+    greeting_at = time.monotonic() + 6 if follow_up else 0
+    heard_words = False
     audio = subprocess.Popen(['pw-record', '--raw', '--rate', '16000', '--channels', '1',
                               '--format', 's16', '-'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    emit(state='ready')
+    emit(state='listening' if follow_up else 'ready')
     try:
         while True:
             data = audio.stdout.read(3200)
@@ -33,20 +39,33 @@ def main():
             done = recognizer.AcceptWaveform(data)
             result = json.loads(recognizer.Result() if done else recognizer.PartialResult())
             text = result.get('text', '') if done else result.get('partial', '')
+            now = time.monotonic()
             if not armed:
                 if re.search(r'\bhey (?:bmo|be mo|be more|bemo)\b', text):
                     armed = True
-                    deadline = time.monotonic() + 15
+                    deadline = now + 15
+                    greeting_at = now + GREETING_DELAY
+                    heard_words = False
                     recognizer = KaldiRecognizer(model, 16000)
                     emit(state='listening')
-            elif done and text.strip():
-                emit(state='command', text=text.strip())
-                recognizer = wake()
-                armed = False
-            elif time.monotonic() > deadline:
-                recognizer = wake()
-                armed = False
-                emit(state='ready')
+            else:
+                heard_words = heard_words or bool(text.strip())
+                if follow_up:
+                    if done and text.strip():
+                        emit(state='command', text=text.strip())
+                        return
+                    if now >= deadline or (not heard_words and now >= greeting_at):
+                        emit(state='expired')
+                        return
+                    continue
+                if (done and text.strip()) or (not heard_words and now >= greeting_at):
+                    emit(state='command', text=text.strip() or 'Hey BMO')
+                    recognizer = wake()
+                    armed = False
+                elif now >= deadline:
+                    recognizer = wake()
+                    armed = False
+                    emit(state='ready')
     finally:
         audio.terminate()
         audio.wait(timeout=3)
